@@ -461,10 +461,12 @@ static void check_combing_mask(hb_filter_private_t *pv, int segment, int start, 
 #endif
 
 #if defined(__aarch64__)
-static inline void mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
-                                   const uint8_t *curn, uint8_t *dst,
-                                   const int width)
+// Returns nonzero when any byte written to dst[1] .. dst[width - 2] is nonzero.
+static inline int mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
+                                  const uint8_t *curn, uint8_t *dst,
+                                  const int width)
 {
+    uint8x8_t any = vdup_n_u8(0);
     const int dilation_threshold = 4;
     uint8x8_t threshold = vdup_n_u8(dilation_threshold);
     uint8x8_t zero_vector = vdup_n_u8(0);
@@ -496,8 +498,10 @@ static inline void mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
         uint8x8_t nonzero_mask = vcgt_u8(cur_vec, zero_vector);
 
         result = vbsl_u8(nonzero_mask, result_if_nonzero, result);
+        any = vorr_u8(any, result);
         vst1_u8(&dst[xx], result);
     }
+    const int tail = xx;
     for (; xx < width - 1; xx++)
     {
         if (cur[xx])
@@ -511,12 +515,20 @@ static inline void mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
 
         dst[xx] = count >= dilation_threshold;
     }
+    uint8_t any_s = vmaxv_u8(any);
+    for (int k = tail; k < width - 1; k++)
+    {
+        any_s |= dst[k];
+    }
+    return any_s != 0;
 }
 
-static inline void mask_erode_row(const uint8_t *curp, const uint8_t *cur,
-                                  const uint8_t *curn, uint8_t *dst,
-                                  const int width)
+// Returns nonzero when any byte written to dst[1] .. dst[width - 2] is nonzero.
+static inline int mask_erode_row(const uint8_t *curp, const uint8_t *cur,
+                                 const uint8_t *curn, uint8_t *dst,
+                                 const int width)
 {
+    uint8x8_t any = vdup_n_u8(0);
     const int erosion_threshold = 2;
     uint8x8_t threshold = vdup_n_u8(erosion_threshold);
     uint8x8_t result_if_zero = vdup_n_u8(0);
@@ -548,8 +560,10 @@ static inline void mask_erode_row(const uint8_t *curp, const uint8_t *cur,
         uint8x8_t nonzero_mask = vceq_u8(cur_vec, result_if_zero);
 
         result = vbsl_u8(nonzero_mask, result_if_zero, result);
+        any = vorr_u8(any, result);
         vst1_u8(&dst[xx], result);
     }
+    const int tail = xx;
     for (; xx < width - 1; xx++)
     {
         if (cur[xx] == 0)
@@ -563,12 +577,20 @@ static inline void mask_erode_row(const uint8_t *curp, const uint8_t *cur,
 
         dst[xx] = count >= erosion_threshold;
     }
+    uint8_t any_s = vmaxv_u8(any);
+    for (int k = tail; k < width - 1; k++)
+    {
+        any_s |= dst[k];
+    }
+    return any_s != 0;
 }
 
-static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
-                                   const uint8_t *curn, uint8_t *dst,
-                                   const int width)
+// Returns nonzero when any byte written to dst[1] .. dst[width - 2] is nonzero.
+static inline int mask_filter_row(const uint8_t *curp, const uint8_t *cur,
+                                  const uint8_t *curn, uint8_t *dst,
+                                  const int width)
 {
+    uint8x8_t any = vdup_n_u8(0);
     int xx = 1;
     for (; xx < width - 8; xx += 8)
     {
@@ -583,9 +605,11 @@ static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
         uint8x8_t v_count = vand_u8(vand_u8(curp_vec, cur_vec), curn_vec);
 
         uint8x8_t result = vand_u8(h_count, v_count);
+        any = vorr_u8(any, result);
 
         vst1_u8(&dst[xx], result);
     }
+    const int tail = xx;
     for (; xx < width - 1; xx++)
     {
         const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
@@ -593,6 +617,12 @@ static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
 
         dst[xx] = h_count & v_count;
     }
+    uint8_t any_s = vmaxv_u8(any);
+    for (int k = tail; k < width - 1; k++)
+    {
+        any_s |= dst[k];
+    }
+    return any_s != 0;
 }
 
 // Returns nonzero when row[1] .. row[width] (every byte the row kernels can
@@ -601,6 +631,15 @@ static inline int mask_row_is_zero(const uint8_t *row, const int width)
 {
     uint8x16_t acc = vdupq_n_u8(0);
     int x = 1;
+    for (; x + 64 <= width + 1; x += 64)
+    {
+        uint8x16_t v = vorrq_u8(vorrq_u8(vld1q_u8(&row[x]), vld1q_u8(&row[x + 16])),
+                                vorrq_u8(vld1q_u8(&row[x + 32]), vld1q_u8(&row[x + 48])));
+        if (vmaxvq_u8(v))
+        {
+            return 0;
+        }
+    }
     for (; x + 16 <= width + 1; x += 16)
     {
         acc = vorrq_u8(acc, vld1q_u8(&row[x]));
@@ -681,8 +720,8 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             }
             else
             {
-                mask_filter_row(m - stride + 1, m + 1, m + stride + 1, dst + 1, width);
-                zero[0][r & 3] = mask_row_is_zero(dst, width);
+                const int any = mask_filter_row(m - stride + 1, m + 1, m + stride + 1, dst + 1, width);
+                zero[0][r & 3] = !any && (dst[1] | dst[width]) == 0;
             }
         }
 
@@ -699,9 +738,9 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             }
             else
             {
-                mask_erode_row(FUSED_ROW(0, r - 1) + 1, FUSED_ROW(0, r) + 1,
-                               FUSED_ROW(0, r + 1) + 1, dst + 1, width);
-                zero[1][r & 3] = mask_row_is_zero(dst, width);
+                const int any = mask_erode_row(FUSED_ROW(0, r - 1) + 1, FUSED_ROW(0, r) + 1,
+                                               FUSED_ROW(0, r + 1) + 1, dst + 1, width);
+                zero[1][r & 3] = !any && (dst[1] | dst[width]) == 0;
             }
         }
 
@@ -718,9 +757,9 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             }
             else
             {
-                mask_dilate_row(FUSED_ROW(1, r - 1) + 1, FUSED_ROW(1, r) + 1,
-                                FUSED_ROW(1, r + 1) + 1, dst + 1, width);
-                zero[2][r & 3] = mask_row_is_zero(dst, width);
+                const int any = mask_dilate_row(FUSED_ROW(1, r - 1) + 1, FUSED_ROW(1, r) + 1,
+                                                FUSED_ROW(1, r + 1) + 1, dst + 1, width);
+                zero[2][r & 3] = !any && (dst[1] | dst[width]) == 0;
             }
         }
 
