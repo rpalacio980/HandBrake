@@ -1162,6 +1162,12 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->comb32detect_max = pv->depth >= 8 ? 15 << (pv->depth - 8) : 15;
 
     pv->cpu_count = hb_get_cpu_count();
+#if defined(__aarch64__)
+    if (pv->mode & MODE_GAMMA)
+    {
+        pv->cpu_count = FFMAX(1, pv->cpu_count / 2);
+    }
+#endif
 
     // Make segment sizes an even number of lines
     int height = hb_image_height(init->pix_fmt, init->geometry.height, 0);
