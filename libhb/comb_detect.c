@@ -100,6 +100,9 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+    // Per mask_filtered row: bytes [2, width) are zero from an earlier
+    // fused-pass clear. NULL when other code may write mask_filtered.
+    uint8_t           *fused_final_zero;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -650,6 +653,10 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
     // Stage 0: filter -> mask_temp, 1: erode -> mask_filtered, 2: dilate -> mask_temp
     uint8_t *const stage_dst[3] = { temp, filtered, temp };
     int zero[3][4];
+    // body_zero: ring slot bytes [2, width) are known to be zero, so a
+    // cleared row need not be memset again.
+    int body_zero[3][4] = { { 0 } };
+    uint8_t *final_zero = pv->fused_final_zero;
 
     const int f_lo  = FFMAX(start - 3, 1), f_hi  = FFMIN(stop + 2, height - 2);
     const int e1_lo = FFMAX(start - 2, 1), e1_hi = FFMIN(stop + 1, height - 2);
@@ -676,13 +683,15 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             const uint8_t *m = mask + r * stride;
             if (mask_row_is_zero(m, width))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                if (width > 2 && !body_zero[0][r & 3]) memset(dst + 2, 0, width - 2);
+                body_zero[0][r & 3] = 1;
                 zero[0][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
             {
                 mask_filter_row(m - stride + 1, m + 1, m + stride + 1, dst + 1, width);
                 zero[0][r & 3] = mask_row_is_zero(dst, width);
+                body_zero[0][r & 3] = zero[0][r & 3];
             }
         }
 
@@ -694,7 +703,8 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
             if (FUSED_ZERO(0, r))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                if (width > 2 && !body_zero[1][r & 3]) memset(dst + 2, 0, width - 2);
+                body_zero[1][r & 3] = 1;
                 zero[1][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
@@ -702,6 +712,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
                 mask_erode_row(FUSED_ROW(0, r - 1) + 1, FUSED_ROW(0, r) + 1,
                                FUSED_ROW(0, r + 1) + 1, dst + 1, width);
                 zero[1][r & 3] = mask_row_is_zero(dst, width);
+                body_zero[1][r & 3] = zero[1][r & 3];
             }
         }
 
@@ -713,7 +724,8 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
             if (FUSED_ZERO(1, r - 1) && FUSED_ZERO(1, r) && FUSED_ZERO(1, r + 1))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                if (width > 2 && !body_zero[2][r & 3]) memset(dst + 2, 0, width - 2);
+                body_zero[2][r & 3] = 1;
                 zero[2][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
@@ -721,6 +733,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
                 mask_dilate_row(FUSED_ROW(1, r - 1) + 1, FUSED_ROW(1, r) + 1,
                                 FUSED_ROW(1, r + 1) + 1, dst + 1, width);
                 zero[2][r & 3] = mask_row_is_zero(dst, width);
+                body_zero[2][r & 3] = zero[2][r & 3];
             }
         }
 
@@ -730,12 +743,19 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst = filtered + r * stride;
             if (FUSED_ZERO(2, r))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                // final_zero[r] records that this row's bytes [2, width)
+                // were cleared by an earlier frame and not written since.
+                if (width > 2 && !(final_zero && final_zero[r]))
+                {
+                    memset(dst + 2, 0, width - 2);
+                }
+                if (final_zero) final_zero[r] = 1;
             }
             else
             {
                 mask_erode_row(FUSED_ROW(2, r - 1) + 1, FUSED_ROW(2, r) + 1,
                                FUSED_ROW(2, r + 1) + 1, dst + 1, width);
+                if (final_zero) final_zero[r] = 0;
             }
         }
     }
@@ -1506,6 +1526,12 @@ static int comb_detect_init(hb_filter_object_t *filter,
             pv->fused_row_size = (pv->mask->plane[0].stride + 64 + 63) & ~63;
             pv->fused_rows = calloc((size_t)pv->cpu_count * 12, pv->fused_row_size);
             pv->fused_erode_dilate = pv->fused_rows != NULL;
+            // draw_mask_box writes mask_filtered in mask/composite modes.
+            if (pv->fused_erode_dilate &&
+                !(pv->mode & (MODE_MASK | MODE_COMPOSITE)))
+            {
+                pv->fused_final_zero = calloc(pv->mask_filtered->plane[0].height, 1);
+            }
         }
 #endif
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
@@ -1675,6 +1701,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+    free(pv->fused_final_zero);
 
     hb_buffer_list_close(&pv->out_list);
 
