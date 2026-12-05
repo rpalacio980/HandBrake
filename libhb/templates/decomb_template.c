@@ -487,7 +487,7 @@ static void FUNC(eedi2_planer)(hb_filter_private_t *pv)
     if (score < spatial_score)                                                                                          \
     {                                                                                                                   \
         spatial_score = score;                                                                                          \
-        if ((pv->mode & MODE_DECOMB_CUBIC) && !vertical_edge)                                                           \
+        if (use_cubic)                                                                                                  \
         {                                                                                                               \
             switch (j)                                                                                                  \
             {                                                                                                           \
@@ -536,7 +536,7 @@ static void FUNC(eedi2_planer)(hb_filter_private_t *pv)
     if (score < spatial_score)                                                                                          \
     {                                                                                                                   \
         spatial_score = score;                                                                                          \
-        if ((pv->mode & MODE_DECOMB_CUBIC) && !vertical_edge)                                                           \
+        if (use_cubic)                                                                                                  \
         {                                                                                                               \
             switch (j)                                                                                                  \
             {                                                                                                           \
@@ -620,6 +620,10 @@ static void FUNC(yadif_filter_line)(const hb_filter_private_t *pv,
     // two-tap interpolation when filtering at the top and bottom edges.
     const int vertical_edge = (y < 3) || (y > (height - 4)) ? 1 : 0;
 
+    // Loop-invariant for the line; reading pv->mode inside the loop forces a
+    // reload after every pixel store, since pixel stores may alias *pv.
+    const int use_cubic = (pv->mode & MODE_DECOMB_CUBIC) && !vertical_edge;
+
     // YADIF_CHECK requires a margin to avoid invalid memory access.
     // In MODE_DECOMB_CUBIC, margin needed is 2 + ABS(param).
     // Else, the margin needed is 1 + ABS(param).
@@ -654,7 +658,7 @@ static void FUNC(yadif_filter_line)(const hb_filter_private_t *pv,
         else // Yadif spatial interpolation
         {
             // Spatial pred is either a bilinear or cubic vertical interpolation.
-            if ((pv->mode & MODE_DECOMB_CUBIC) && !vertical_edge)
+            if (use_cubic)
             {
                 spatial_pred = FUNC(cubic_interpolate_pixel)(crop_table,
                                                              cur[-3 * stride_cur], cur[-stride_cur],
