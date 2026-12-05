@@ -111,9 +111,12 @@ taskset_cycle( taskset_t *ts )
     }
 
     /*
-     * Signal all threads that their work is available.
+     * Signal threads 1..n-1 that their work is available. Segment 0 is
+     * run by the calling thread, which would otherwise just block until
+     * the workers finish; this saves a wake/handoff per cycle. Thread 0
+     * is still created so that taskset_fini() can stop it as before.
      */
-    for (i = 0; i < ts->thread_count; i++) {
+    for (i = 1; i < ts->thread_count; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
@@ -121,12 +124,17 @@ taskset_cycle( taskset_t *ts )
         hb_unlock( thread->lock );
     }
 
+    if (ts->thread_count > 0)
+    {
+        ts->work_func( taskset_thread_args( ts, 0 ) );
+    }
+
     /*
      * Wait until all threads have completed.  Note that we must
      * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)
      * may unblock prematurely.
      */
-    for ( i = 0; i < ts->thread_count; i++ )
+    for ( i = 1; i < ts->thread_count; i++ )
     {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
