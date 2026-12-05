@@ -201,6 +201,7 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     for (int y = segment_start; y < segment_stop; y++)
     {
         memset(&pv->mask->plane[0].data[y * mask_stride], 0, mask_stride);
+        pv->raw_row_nz[y] = 0;
     }
     int tail_start = 0;
     const float32x4_t v_athresh = vdupq_n_f32(athresh);
@@ -353,6 +354,10 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                         mask[1] = mask32[1];
                         mask[2] = mask32[2];
                         mask[3] = mask32[3];
+                        if (vmaxvq_u32(mask_vec))
+                        {
+                            pv->raw_row_nz[y] = 1;
+                        }
                     }
                 }
                 cur_up2_vec = cur_up1_vec;
@@ -427,6 +432,7 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                     if (combing > athresh6)
                     {
                         mask[0] = 1;
+                        pv->raw_row_nz[y] = 1;
                     }
                 }
             }

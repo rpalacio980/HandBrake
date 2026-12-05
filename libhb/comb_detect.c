@@ -100,6 +100,11 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+    // Per raw-mask-row "may be nonzero" flags maintained by the Windows
+    // ARM64 gamma detect kernel; raw_row_nz_valid when the fused pass may
+    // rely on them.
+    uint8_t           *raw_row_nz;
+    int                raw_row_nz_valid;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -674,7 +679,19 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             src = stage_dst[0] + r * stride;
             dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
             const uint8_t *m = mask + r * stride;
-            if (mask_row_is_zero(m, width))
+            int raw_zero;
+            if (pv->raw_row_nz_valid)
+            {
+                // The filter output needs rows r - 1, r and r + 1 all set
+                // at the same column, so any all-zero row zeroes the output.
+                raw_zero = !(pv->raw_row_nz[r - 1] && pv->raw_row_nz[r] &&
+                             pv->raw_row_nz[r + 1]);
+            }
+            else
+            {
+                raw_zero = mask_row_is_zero(m, width);
+            }
+            if (raw_zero)
             {
                 if (width > 2) memset(dst + 2, 0, width - 2);
                 zero[0][r & 3] = (dst[1] | dst[width]) == 0;
@@ -1376,6 +1393,17 @@ static int comb_detect_init(hb_filter_object_t *filter,
     memset(pv->mask_filtered->data, 0, pv->mask_filtered->size);
     memset(pv->mask_temp->data, 0, pv->mask_temp->size);
 
+    pv->raw_row_nz = calloc(init->geometry.height, 1);
+    if (pv->raw_row_nz == NULL)
+    {
+        hb_error("comb_detect: calloc failed");
+        return -1;
+    }
+#if defined(__aarch64__) && defined(_WIN32)
+    // Only the Windows ARM64 gamma detect kernel maintains raw_row_nz.
+    pv->raw_row_nz_valid = (pv->mode & MODE_GAMMA) != 0;
+#endif
+
     // Set the functions for the current bit depth
     switch (pv->depth)
     {
@@ -1675,6 +1703,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+    free(pv->raw_row_nz);
 
     hb_buffer_list_close(&pv->out_list);
 
