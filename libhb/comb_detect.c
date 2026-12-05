@@ -100,6 +100,9 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+    // Per-row "mask_filtered row may be nonzero" flags written by the fused
+    // pass; NULL when zero-row skipping of the comb check is disabled.
+    uint8_t           *row_nonzero;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -170,9 +173,25 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
 
     const int stride = pv->mask_filtered->plane[0].stride;
     const int width = pv->mask_filtered->plane[0].width;
+    const uint8_t *row_nonzero = pv->row_nonzero;
 
     for (int y = start; y < (stop - block_height + 1); y = y + block_height)
     {
+        if (row_nonzero != NULL)
+        {
+            // Every block in an all-zero strip scores 0 < threshold / 2
+            // and leaves no state behind, so the strip can be skipped.
+            int any = 0;
+            for (int block_y = 0; block_y < block_height; block_y++)
+            {
+                any |= row_nonzero[y + block_y];
+            }
+            if (!any)
+            {
+                continue;
+            }
+        }
+
         for (int x = 0; x < (width - block_width); x = x + block_width)
         {
             int block_score = 0;
@@ -731,11 +750,19 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             if (FUSED_ZERO(2, r))
             {
                 if (width > 2) memset(dst + 2, 0, width - 2);
+                if (pv->row_nonzero != NULL)
+                {
+                    pv->row_nonzero[r] = (dst[0] | dst[1]) != 0;
+                }
             }
             else
             {
                 mask_erode_row(FUSED_ROW(2, r - 1) + 1, FUSED_ROW(2, r) + 1,
                                FUSED_ROW(2, r + 1) + 1, dst + 1, width);
+                if (pv->row_nonzero != NULL)
+                {
+                    pv->row_nonzero[r] = dst[0] != 0 || !mask_row_is_zero(dst, width);
+                }
             }
         }
     }
@@ -1243,6 +1270,26 @@ static int comb_segmenter(hb_filter_private_t *pv)
         }
     }
     reset_combing_results(pv);
+#if defined(__aarch64__)
+    if (pv->row_nonzero != NULL)
+    {
+        // Rows 0 and height - 1 are not written by the fused pass.
+        const int width  = pv->mask_filtered->plane[0].width;
+        const int stride = pv->mask_filtered->plane[0].stride;
+        const int last   = pv->mask_filtered->plane[0].height - 1;
+        const uint8_t *row0 = pv->mask_filtered->plane[0].data;
+        const uint8_t *rowl = row0 + last * stride;
+        pv->row_nonzero[0]    = row0[0] != 0 || !mask_row_is_zero(row0, width);
+        pv->row_nonzero[last] = rowl[0] != 0 || !mask_row_is_zero(rowl, width);
+
+        if (memchr(pv->row_nonzero, 1, last + 1) == NULL)
+        {
+            // An all-zero mask gives every block a score of 0, which is
+            // below threshold / 2, so the check would change nothing.
+            return check_combing_results(pv);
+        }
+    }
+#endif
     taskset_cycle(&pv->comb_detect_check_taskset);
     return check_combing_results(pv);
 }
@@ -1506,6 +1553,16 @@ static int comb_detect_init(hb_filter_object_t *filter,
             pv->fused_row_size = (pv->mask->plane[0].stride + 64 + 63) & ~63;
             pv->fused_rows = calloc((size_t)pv->cpu_count * 12, pv->fused_row_size);
             pv->fused_erode_dilate = pv->fused_rows != NULL;
+            // Zero-row skipping of the comb check relies on mask_filtered
+            // being written only by the fused pass (draw_mask_box also
+            // writes it in mask/composite modes) and on a score of 0 never
+            // reaching block_threshold / 2.
+            if (pv->fused_erode_dilate &&
+                !(pv->mode & (MODE_MASK | MODE_COMPOSITE)) &&
+                pv->block_threshold / 2 > 0)
+            {
+                pv->row_nonzero = calloc(pv->mask_filtered->plane[0].height, 1);
+            }
         }
 #endif
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
@@ -1675,6 +1732,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+    free(pv->row_nonzero);
 
     hb_buffer_list_close(&pv->out_list);
 
