@@ -33,6 +33,7 @@ Original "Faster" settings:
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#include <stdatomic.h>
 #endif
 
 typedef struct comb_detect_thread_arg_s
@@ -100,6 +101,14 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+#if defined(__aarch64__)
+    // Detect and fused mask filtering run in one comb_detect_filter_taskset
+    // cycle; each segment publishes detect_gen in detect_done[] when its
+    // raw mask rows are complete.
+    int                combined_detect_mask;
+    unsigned           detect_gen;
+    atomic_uint       *detect_done;
+#endif
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -1180,6 +1189,54 @@ static void comb_detect_filter_work(void *thread_args_v)
     }
 }
 
+#if defined(__aarch64__)
+/*
+ * Comb detection followed by the fused mask filter for the same segment.
+ * The fused pass reads raw mask rows [start - 4, stop + 4), so before it
+ * starts, every segment whose detect output overlaps that range must have
+ * published this cycle's generation. All segments run in the same cycle,
+ * so every wait is satisfied once those segments finish detection.
+ */
+static void comb_detect_filter_mask_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+    taskset_t *ts = &pv->comb_detect_filter_taskset;
+    const unsigned gen = pv->detect_gen;
+    const int segment = thread_args->arg.segment;
+    const int lo = thread_args->segment_start[0] - 4;
+    const int hi = thread_args->segment_start[0] + thread_args->segment_height[0] + 4;
+
+    comb_detect_filter_work(thread_args_v);
+    atomic_store_explicit(&pv->detect_done[segment], gen, memory_order_release);
+
+    for (int ii = 0; ii < ts->thread_count; ii++)
+    {
+        const comb_detect_thread_arg_t *other = taskset_thread_args(ts, ii);
+        const int o_start = other->segment_start[0];
+        const int o_stop  = o_start + other->segment_height[0];
+        if (ii == segment || o_stop <= lo || o_start >= hi)
+        {
+            continue;
+        }
+        int spins = 0;
+        while (atomic_load_explicit(&pv->detect_done[ii], memory_order_acquire) != gen)
+        {
+            if (++spins < 2000)
+            {
+                __asm__ volatile("yield");
+            }
+            else
+            {
+                hb_yield();
+            }
+        }
+    }
+
+    mask_filter_erode_dilate_work(thread_args_v);
+}
+#endif
+
 static void store_ref(hb_filter_private_t *pv, hb_buffer_t *b)
 {
     // Free unused buffer
@@ -1230,9 +1287,19 @@ static int comb_segmenter(hb_filter_private_t *pv)
      * Now that all data for comb detection is ready for
      * our threads, fire them off and wait for their completion.
      */
+#if defined(__aarch64__)
+    if (pv->combined_detect_mask)
+    {
+        pv->detect_gen++;
+    }
+#endif
     taskset_cycle(&pv->comb_detect_filter_taskset);
 
-    if (pv->mode & MODE_FILTER)
+    if ((pv->mode & MODE_FILTER)
+#if defined(__aarch64__)
+        && !pv->combined_detect_mask
+#endif
+       )
     {
         taskset_cycle(&pv->mask_filter_taskset);
         if (pv->filter_mode == FILTER_ERODE_DILATE && !pv->fused_erode_dilate)
@@ -1559,6 +1626,28 @@ static int comb_detect_init(hb_filter_object_t *filter,
             comb_detect_prev_thread_args = thread_args;
         }
 
+#if defined(__aarch64__)
+        if (pv->fused_erode_dilate)
+        {
+            pv->detect_done = calloc(pv->cpu_count, sizeof(atomic_uint));
+            if (pv->detect_done != NULL)
+            {
+                for (int ii = 0; ii < pv->cpu_count; ii++)
+                {
+                    atomic_init(&pv->detect_done[ii], 0);
+                    comb_detect_thread_arg_t *fa =
+                        taskset_thread_args(&pv->comb_detect_filter_taskset, ii);
+                    fa->fused_rows = pv->fused_rows +
+                                     (size_t)ii * 12 * pv->fused_row_size;
+                }
+                // Threads are started lazily on the first cycle, so the
+                // work function can still be switched here.
+                pv->comb_detect_filter_taskset.work_func = comb_detect_filter_mask_work;
+                pv->combined_detect_mask = 1;
+            }
+        }
+#endif
+
         if (pv->filter_mode == FILTER_ERODE_DILATE && !pv->fused_erode_dilate)
         {
             if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
@@ -1675,6 +1764,9 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+#if defined(__aarch64__)
+    free(pv->detect_done);
+#endif
 
     hb_buffer_list_close(&pv->out_list);
 
