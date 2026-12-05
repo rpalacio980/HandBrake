@@ -171,6 +171,65 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
     const int stride = pv->mask_filtered->plane[0].stride;
     const int width = pv->mask_filtered->plane[0].width;
 
+    // Outside mask/composite modes (where draw_mask_box writes 128s),
+    // mask_filtered only holds 0/1 bytes, so per-lane u8 sums over up to
+    // 255 rows cannot wrap and one widening reduction per block equals the
+    // sum of the per-row vaddvq_u8 results. Each strip is streamed row by
+    // row into per-block accumulators; the per-block decisions then run in
+    // the original order with the same scores.
+    if (block_width == 16 && block_height <= 255 &&
+        !(pv->mode & (MODE_MASK | MODE_COMPOSITE)))
+    {
+        enum { CHUNK_BLOCKS = 256 };
+        uint8x16_t acc[CHUNK_BLOCKS];
+        const uint8_t *data = pv->mask_filtered->plane[0].data;
+
+        for (int y = start; y < (stop - block_height + 1); y = y + block_height)
+        {
+            for (int x0 = 0; x0 < (width - block_width); x0 += CHUNK_BLOCKS * 16)
+            {
+                int nblocks = 0;
+                for (int x = x0; x < (width - block_width) && nblocks < CHUNK_BLOCKS; x += 16)
+                {
+                    acc[nblocks++] = vdupq_n_u8(0);
+                }
+                for (int block_y = 0; block_y < block_height; block_y++)
+                {
+                    const uint8_t *row = data + (y + block_y) * stride + x0;
+                    for (int b = 0; b < nblocks; b++)
+                    {
+                        acc[b] = vaddq_u8(acc[b], vld1q_u8(row + b * 16));
+                    }
+                }
+                for (int b = 0; b < nblocks; b++)
+                {
+                    const int x = x0 + b * 16;
+                    const int block_score = vaddlvq_u8(acc[b]);
+
+                    if (pv->comb_check_complete)
+                    {
+                        // Some other thread found coming before this one
+                        return;
+                    }
+
+                    if (block_score >= (threshold / 2))
+                    {
+                        pv->mask_box_x = x;
+                        pv->mask_box_y = y;
+
+                        pv->block_score[segment] = block_score;
+                        if (block_score > threshold)
+                        {
+                            pv->comb_check_complete = 1;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     for (int y = start; y < (stop - block_height + 1); y = y + block_height)
     {
         for (int x = 0; x < (width - block_width); x = x + block_width)
