@@ -471,6 +471,29 @@ static inline void mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
     uint8x8_t result_if_nonzero = vdup_n_u8(1);
 
     int xx = 1;
+    // 16-wide over exactly the lanes the 8-wide loop below would cover;
+    // the lane operations are identical.
+    for (; xx + 8 < width - 8; xx += 16)
+    {
+        uint8x16_t p_l = vld1q_u8(&curp[xx-1]);
+        uint8x16_t p_c = vld1q_u8(&curp[xx]);
+        uint8x16_t p_r = vld1q_u8(&curp[xx+1]);
+        uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+        uint8x16_t c_c = vld1q_u8(&cur[xx]);
+        uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+        uint8x16_t n_l = vld1q_u8(&curn[xx-1]);
+        uint8x16_t n_c = vld1q_u8(&curn[xx]);
+        uint8x16_t n_r = vld1q_u8(&curn[xx+1]);
+
+        uint8x16_t sum = vaddq_u8(vaddq_u8(vaddq_u8(p_l, p_c), p_r),
+                                  vaddq_u8(c_l, c_r));
+        sum = vaddq_u8(sum, vaddq_u8(vaddq_u8(n_l, n_c), n_r));
+
+        uint8x16_t result = vandq_u8(vcgeq_u8(sum, vdupq_n_u8(dilation_threshold)),
+                                     vdupq_n_u8(1));
+        result = vbslq_u8(vcgtq_u8(c_c, vdupq_n_u8(0)), vdupq_n_u8(1), result);
+        vst1q_u8(&dst[xx], result);
+    }
     for (; xx < width - 8; xx += 8)
     {
         uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -523,6 +546,29 @@ static inline void mask_erode_row(const uint8_t *curp, const uint8_t *cur,
     uint8x8_t conv_vector = vdup_n_u8(1);
 
     int xx = 1;
+    // 16-wide over exactly the lanes the 8-wide loop below would cover;
+    // the lane operations are identical.
+    for (; xx + 8 < width - 8; xx += 16)
+    {
+        uint8x16_t p_l = vld1q_u8(&curp[xx-1]);
+        uint8x16_t p_c = vld1q_u8(&curp[xx]);
+        uint8x16_t p_r = vld1q_u8(&curp[xx+1]);
+        uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+        uint8x16_t c_c = vld1q_u8(&cur[xx]);
+        uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+        uint8x16_t n_l = vld1q_u8(&curn[xx-1]);
+        uint8x16_t n_c = vld1q_u8(&curn[xx]);
+        uint8x16_t n_r = vld1q_u8(&curn[xx+1]);
+
+        uint8x16_t sum = vaddq_u8(vaddq_u8(vaddq_u8(p_l, p_c), p_r),
+                                  vaddq_u8(c_l, c_r));
+        sum = vaddq_u8(sum, vaddq_u8(vaddq_u8(n_l, n_c), n_r));
+
+        uint8x16_t result = vandq_u8(vcgeq_u8(sum, vdupq_n_u8(erosion_threshold)),
+                                     vdupq_n_u8(1));
+        result = vbslq_u8(vceqq_u8(c_c, vdupq_n_u8(0)), vdupq_n_u8(0), result);
+        vst1q_u8(&dst[xx], result);
+    }
     for (; xx < width - 8; xx += 8)
     {
         uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -570,6 +616,18 @@ static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
                                    const int width)
 {
     int xx = 1;
+    // 16-wide over exactly the lanes the 8-wide loop below would cover;
+    // the lane operations are identical.
+    for (; xx + 8 < width - 8; xx += 16)
+    {
+        uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+        uint8x16_t c_c = vld1q_u8(&cur[xx]);
+        uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+        uint8x16_t h = vandq_u8(vandq_u8(c_l, c_c), c_r);
+        uint8x16_t v = vandq_u8(vandq_u8(vld1q_u8(&curp[xx]), c_c),
+                                vld1q_u8(&curn[xx]));
+        vst1q_u8(&dst[xx], vandq_u8(h, v));
+    }
     for (; xx < width - 8; xx += 8)
     {
         uint8x8_t curp_vec = vld1_u8(&curp[xx]);
