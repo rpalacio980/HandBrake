@@ -73,6 +73,12 @@ struct hb_filter_private_s
     int                comb32detect_min;
     int                comb32detect_max;
     float             *gamma_lut;
+    // 8-bit exact integer equivalents of the gamma threshold tests:
+    // [0] spatial up/down diff > athresh  <=> neighbor <  [0][cur]
+    // [1] spatial up/down diff < -athresh <=> neighbor >  [1][cur]
+    // [2],[3] |gamma diff| > mthresh <=> other < [2][base] || other > [3][base]
+    uint8_t            gamma_tables[4][256];
+    int                gamma_tables_ok;
 
     int                comb_detect_ready;
     int                force_exaustive_check;
@@ -1256,6 +1262,51 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+#if defined(__aarch64__) && defined(_WIN32)
+// Derive per-value integer thresholds that reproduce the float gamma
+// comparisons bit-exactly. Every table entry is verified exhaustively
+// against the float test; if any value cannot be expressed this way the
+// fast path stays disabled.
+static int build_gamma_tables(hb_filter_private_t *pv)
+{
+    const float *lut = pv->gamma_lut;
+    const float a = pv->gamma_spatial_threshold;
+    const float m = pv->gamma_motion_threshold;
+
+    if (pv->depth != 8 || !(m > 0))
+    {
+        return 0;
+    }
+    for (int b = 0; b < 256; b++)
+    {
+        int sp_lo = 0, sp_hi = 255, m_lo = 0, m_hi = 255;
+        while (sp_lo < 256 && lut[b] - lut[sp_lo] > a) sp_lo++;
+        while (sp_hi >= 0 && lut[b] - lut[sp_hi] < -a) sp_hi--;
+        while (m_lo < 256 && fabsf(lut[m_lo] - lut[b]) > m) m_lo++;
+        while (m_hi >= 0 && fabsf(lut[m_hi] - lut[b]) > m) m_hi--;
+        if (sp_lo > 255 || sp_hi < 0 || m_lo > 255 || m_hi < 0)
+        {
+            return 0;
+        }
+        for (int u = 0; u < 256; u++)
+        {
+            const float d = lut[b] - lut[u];
+            const float dm = fabsf(lut[u] - lut[b]);
+            if ((d > a) != (u < sp_lo) || (d < -a) != (u > sp_hi) ||
+                (dm > m) != (u < m_lo || u > m_hi))
+            {
+                return 0;
+            }
+        }
+        pv->gamma_tables[0][b] = sp_lo;
+        pv->gamma_tables[1][b] = sp_hi;
+        pv->gamma_tables[2][b] = m_lo;
+        pv->gamma_tables[3][b] = m_hi;
+    }
+    return 1;
+}
+#endif
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1336,6 +1387,9 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;
     pv->comb32detect_max = pv->depth >= 8 ? 15 << (pv->depth - 8) : 15;
+#if defined(__aarch64__) && defined(_WIN32)
+    pv->gamma_tables_ok = build_gamma_tables(pv);
+#endif
 
     pv->cpu_count = hb_get_cpu_count();
 #if defined(__aarch64__) && defined(_WIN32)
