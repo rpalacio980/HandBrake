@@ -74,6 +74,13 @@ struct hb_filter_private_s
     int                comb32detect_max;
     float             *gamma_lut;
 
+    // 8-bit exact integer form of the gamma spatial test:
+    // lut[c] - lut[u] >  athresh  <=>  u < gamma_lo_limit[c]
+    // lut[c] - lut[u] < -athresh  <=>  u > gamma_hi_limit[c]
+    int                gamma_spatial_int;
+    uint8_t            gamma_lo_limit[256];
+    uint8_t            gamma_hi_limit[256];
+
     int                comb_detect_ready;
     int                force_exaustive_check;
 
@@ -1256,6 +1263,53 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+#if defined(__aarch64__)
+// Derive per-value integer limits that reproduce the float spatial test
+// exactly, and enable them only if an exhaustive check confirms it.
+static void build_gamma_spatial_limits(hb_filter_private_t *pv)
+{
+    pv->gamma_spatial_int = 0;
+    if (pv->depth != 8)
+    {
+        return;
+    }
+    const float *lut = pv->gamma_lut;
+    const float a = pv->gamma_spatial_threshold;
+    if (!(a >= 0.0f))
+    {
+        return;
+    }
+    for (int c = 0; c < 256; c++)
+    {
+        int lo = 0;
+        while (lo < 256 && lut[c] - lut[lo] > a)
+        {
+            lo++;
+        }
+        int hi = 255;
+        while (hi >= 0 && lut[c] - lut[hi] < -a)
+        {
+            hi--;
+        }
+        if (lo > 255 || hi < 0)
+        {
+            return;
+        }
+        for (int u = 0; u < 256; u++)
+        {
+            const float diff = lut[c] - lut[u];
+            if ((diff > a) != (u < lo) || (diff < -a) != (u > hi))
+            {
+                return;
+            }
+        }
+        pv->gamma_lo_limit[c] = (uint8_t)lo;
+        pv->gamma_hi_limit[c] = (uint8_t)hi;
+    }
+    pv->gamma_spatial_int = 1;
+}
+#endif
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1336,6 +1390,9 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;
     pv->comb32detect_max = pv->depth >= 8 ? 15 << (pv->depth - 8) : 15;
+#if defined(__aarch64__)
+    build_gamma_spatial_limits(pv);
+#endif
 
     pv->cpu_count = hb_get_cpu_count();
 #if defined(__aarch64__)
