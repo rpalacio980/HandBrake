@@ -266,7 +266,21 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 uint32x4_t condition2 = vandq_u32(cond3, cond4);
                 uint32x4_t condition = vorrq_u32(condition1, condition2);
 
-                if(vmaxvq_u32(condition) > 0)
+                // The final mask is condition & combing & motion. The combing
+                // test only needs the current-frame rows already in registers,
+                // so evaluate it first and skip the temporal LUT gathers when
+                // no lane can be marked.
+                uint32x4_t candidate = condition;
+                int any_candidate = vmaxvq_u32(condition) > 0;
+                if (any_candidate)
+                {
+                    float32x4_t combing1 = vabsq_f32(vsubq_f32(vaddq_f32(vaddq_f32(cur_up2_vec, vmulq_f32(cur_vec, v_four)),cur_down2_vec), vmulq_f32(vaddq_f32(cur_up1_vec, cur_down1_vec), v_three)));
+                    uint32x4_t combing_cond = vcgtq_f32(combing1, v_athresh6);
+                    candidate = vandq_u32(condition, combing_cond);
+                    any_candidate = vmaxvq_u32(candidate) > 0;
+                }
+
+                if (any_candidate)
                 {
                     uint32x4_t motion = vdupq_n_u32(0);
                     uint32x4_t motion1 = vdupq_n_u32(0);
@@ -331,13 +345,9 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                     uint32x4_t motion_check = vorrq_u32(motion, v_exhaustive_check);
                     motion_check = vcgtq_u32(motion_check, mask_vec);
 
-                    if (vmaxvq_u32(vandq_u32(motion_check, condition)) > 0)
+                    mask_vec = vandq_u32(candidate, motion_check);
+                    if (vmaxvq_u32(mask_vec) > 0)
                     {
-                        float32x4_t combing1 = vabsq_f32(vsubq_f32(vaddq_f32(vaddq_f32(cur_up2_vec, vmulq_f32(cur_vec, v_four)),cur_down2_vec), vmulq_f32(vaddq_f32(cur_up1_vec, cur_down1_vec), v_three)));
-
-                        uint32x4_t combing_cond = vcgtq_f32(combing1, v_athresh6);
-                        mask_vec = vandq_u32(combing_cond, motion_check);
-                        mask_vec = vandq_u32(mask_vec, condition);
                         mask_vec = vandq_u32(mask_vec, v_one);
 
                         vst1q_u32(mask32, mask_vec);
