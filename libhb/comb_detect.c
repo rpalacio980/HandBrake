@@ -74,6 +74,13 @@ struct hb_filter_private_s
     int                comb32detect_max;
     float             *gamma_lut;
 
+    // 8-bit gamma spatial prefilter: lut[c] - lut[u] > athresh implies
+    // u < gamma_spatial_below[c]; lut[c] - lut[u] < -athresh implies
+    // u > gamma_spatial_above[c].
+    int                gamma_prefilter;
+    uint8_t            gamma_spatial_below[256];
+    uint8_t            gamma_spatial_above[256];
+
     int                comb_detect_ready;
     int                force_exaustive_check;
 
@@ -1256,6 +1263,45 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+static void build_gamma_spatial_tables(hb_filter_private_t *pv)
+{
+    pv->gamma_prefilter = 0;
+#if defined(__aarch64__)
+    if (pv->max_value != 255)
+    {
+        return;
+    }
+    const float athresh = pv->gamma_spatial_threshold;
+    for (int c = 0; c < 256; c++)
+    {
+        // below: one past the largest u passing the "above neighbor" test,
+        // above: one before the smallest u passing the "below neighbor" test.
+        int below = 0;
+        int above = 256;
+        for (int u = 0; u < 256; u++)
+        {
+            const float diff = pv->gamma_lut[c] - pv->gamma_lut[u];
+            if (diff > athresh)
+            {
+                below = u + 1;
+            }
+            if (diff < -athresh && above == 256)
+            {
+                above = u;
+            }
+        }
+        above -= 1;
+        if (below > 255 || above < 0)
+        {
+            return;
+        }
+        pv->gamma_spatial_below[c] = below;
+        pv->gamma_spatial_above[c] = above;
+    }
+    pv->gamma_prefilter = 1;
+#endif
+}
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1332,6 +1378,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->gamma_motion_threshold    = (float)pv->motion_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold   = (float)pv->spatial_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold6  = 6 * pv->gamma_spatial_threshold;
+    build_gamma_spatial_tables(pv);
     pv->spatial_threshold_squared = pv->spatial_threshold * pv->spatial_threshold;
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;

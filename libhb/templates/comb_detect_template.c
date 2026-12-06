@@ -140,6 +140,195 @@ static inline float32x4_t FUNC(load_gamma4)(const float *lut, const pixel *sourc
     return (float32x4_t){lut[source[0]], lut[source[1]], lut[source[2]], lut[source[3]]};
 }
 
+#if BIT_DEPTH <= 8
+static inline uint8x16x4_t FUNC(load_table64)(const uint8_t *table)
+{
+    uint8x16x4_t result;
+    result.val[0] = vld1q_u8(table);
+    result.val[1] = vld1q_u8(table + 16);
+    result.val[2] = vld1q_u8(table + 32);
+    result.val[3] = vld1q_u8(table + 48);
+    return result;
+}
+
+// Full gamma comb test for four adjacent pixels, same operations as the
+// rolling-window path below.
+static inline void FUNC(detect_gamma_group4)(const hb_filter_private_t *pv,
+                                             const pixel *prev, const pixel *cur,
+                                             const pixel *next, uint8_t *mask,
+                                             const int stride_prev, const int stride_cur,
+                                             const int stride_next)
+{
+    const float *lut = pv->gamma_lut;
+    const float mthresh = pv->gamma_motion_threshold;
+    const float athresh = pv->gamma_spatial_threshold;
+    const float32x4_t v_athresh = vdupq_n_f32(athresh);
+    const float32x4_t v_athresh_neg = vdupq_n_f32(-athresh);
+    const float32x4_t v_mthresh = vdupq_n_f32(mthresh);
+    const float32x4_t v_athresh6 = vdupq_n_f32(pv->gamma_spatial_threshold6);
+    const float32x4_t v_four = vdupq_n_f32(4.0f);
+    const float32x4_t v_three = vdupq_n_f32(3.0f);
+    const uint32x4_t v_one = vdupq_n_u32(1);
+    const uint32x4_t v_exhaustive_check = vdupq_n_u32(pv->force_exaustive_check);
+
+    float32x4_t cur_vec = FUNC(load_gamma4)(lut, cur);
+    float32x4_t cur_up1_vec = FUNC(load_gamma4)(lut, cur - stride_cur);
+    float32x4_t cur_down1_vec = FUNC(load_gamma4)(lut, cur + stride_cur);
+
+    float32x4_t up_diff1 = vsubq_f32(cur_vec, cur_up1_vec);
+    float32x4_t down_diff1 = vsubq_f32(cur_vec, cur_down1_vec);
+
+    uint32x4_t cond1 = vcgtq_f32(up_diff1, v_athresh);
+    uint32x4_t cond2 = vcgtq_f32(down_diff1, v_athresh);
+    uint32x4_t cond3 = vcltq_f32(up_diff1, v_athresh_neg);
+    uint32x4_t cond4 = vcltq_f32(down_diff1, v_athresh_neg);
+
+    uint32x4_t condition = vorrq_u32(vandq_u32(cond1, cond2), vandq_u32(cond3, cond4));
+    if (vmaxvq_u32(condition) == 0)
+    {
+        return;
+    }
+
+    uint32x4_t motion;
+    if (mthresh > 0)
+    {
+        float32x4_t prev_vec = FUNC(load_gamma4)(lut, prev);
+        float32x4_t prev_up_1_vec = FUNC(load_gamma4)(lut, prev - stride_prev);
+        float32x4_t prev_down_1_vec = FUNC(load_gamma4)(lut, prev + stride_prev);
+        float32x4_t next_vec = FUNC(load_gamma4)(lut, next);
+        float32x4_t next_up_1_vec = FUNC(load_gamma4)(lut, next - stride_next);
+        float32x4_t next_down_1_vec = FUNC(load_gamma4)(lut, next + stride_next);
+
+        float32x4_t abs_diff1 = vabsq_f32(vsubq_f32(prev_vec, cur_vec));
+        float32x4_t abs_diff2 = vabsq_f32(vsubq_f32(cur_up1_vec, next_up_1_vec));
+        float32x4_t abs_diff3 = vabsq_f32(vsubq_f32(cur_down1_vec, next_down_1_vec));
+
+        uint32x4_t motion_cond1 = vcgtq_f32(abs_diff1, v_mthresh);
+        uint32x4_t motion_cond2 = vcgtq_f32(abs_diff2, v_mthresh);
+        uint32x4_t motion_cond3 = vcgtq_f32(abs_diff3, v_mthresh);
+        motion = vandq_u32(vandq_u32(motion_cond1, motion_cond2), motion_cond3);
+
+        float32x4_t abs_diff4 = vabsq_f32(vsubq_f32(next_vec, cur_vec));
+        float32x4_t abs_diff5 = vabsq_f32(vsubq_f32(prev_up_1_vec, cur_up1_vec));
+        float32x4_t abs_diff6 = vabsq_f32(vsubq_f32(prev_down_1_vec, cur_down1_vec));
+
+        uint32x4_t motion_cond4 = vcgtq_f32(abs_diff4, v_mthresh);
+        uint32x4_t motion_cond5 = vcgtq_f32(abs_diff5, v_mthresh);
+        uint32x4_t motion_cond6 = vcgtq_f32(abs_diff6, v_mthresh);
+        uint32x4_t motion1 = vandq_u32(vandq_u32(motion_cond4, motion_cond5), motion_cond6);
+        motion = vorrq_u32(motion, motion1);
+    }
+    else
+    {
+        motion = vdupq_n_u32(1);
+    }
+
+    uint32x4_t motion_check = vorrq_u32(motion, v_exhaustive_check);
+    motion_check = vcgtq_u32(motion_check, vdupq_n_u32(0));
+
+    if (vmaxvq_u32(vandq_u32(motion_check, condition)) > 0)
+    {
+        float32x4_t cur_up2_vec = FUNC(load_gamma4)(lut, cur - 2 * stride_cur);
+        float32x4_t cur_down2_vec = FUNC(load_gamma4)(lut, cur + 2 * stride_cur);
+        float32x4_t combing1 = vabsq_f32(vsubq_f32(vaddq_f32(vaddq_f32(cur_up2_vec, vmulq_f32(cur_vec, v_four)),cur_down2_vec), vmulq_f32(vaddq_f32(cur_up1_vec, cur_down1_vec), v_three)));
+
+        uint32x4_t combing_cond = vcgtq_f32(combing1, v_athresh6);
+        uint32x4_t mask_vec = vandq_u32(combing_cond, motion_check);
+        mask_vec = vandq_u32(mask_vec, condition);
+        mask_vec = vandq_u32(mask_vec, v_one);
+
+        uint32_t mask32[4];
+        vst1q_u32(mask32, mask_vec);
+        mask[0] = mask32[0];
+        mask[1] = mask32[1];
+        mask[2] = mask32[2];
+        mask[3] = mask32[3];
+    }
+}
+
+// Row-major gamma comb detection over columns [0, width8). Sixteen pixels at
+// a time, the spatial test is first evaluated on raw 8-bit values with
+// per-value thresholds derived from the gamma LUT; only four-pixel groups
+// that can pass it run the full float test above.
+static void FUNC(detect_gamma_prefiltered_segment)(hb_filter_private_t *pv,
+                                                   const int segment_start,
+                                                   const int segment_stop,
+                                                   const int width8)
+{
+    const int stride_prev = pv->ref[0]->plane[0].stride;
+    const int stride_cur  = pv->ref[1]->plane[0].stride;
+    const int stride_next = pv->ref[2]->plane[0].stride;
+    const int mask_stride = pv->mask->plane[0].stride;
+
+    const uint8x16x4_t below0 = FUNC(load_table64)(pv->gamma_spatial_below);
+    const uint8x16x4_t below1 = FUNC(load_table64)(pv->gamma_spatial_below + 64);
+    const uint8x16x4_t below2 = FUNC(load_table64)(pv->gamma_spatial_below + 128);
+    const uint8x16x4_t below3 = FUNC(load_table64)(pv->gamma_spatial_below + 192);
+    const uint8x16x4_t above0 = FUNC(load_table64)(pv->gamma_spatial_above);
+    const uint8x16x4_t above1 = FUNC(load_table64)(pv->gamma_spatial_above + 64);
+    const uint8x16x4_t above2 = FUNC(load_table64)(pv->gamma_spatial_above + 128);
+    const uint8x16x4_t above3 = FUNC(load_table64)(pv->gamma_spatial_above + 192);
+    const uint8x16_t v64 = vdupq_n_u8(64);
+
+    for (int y = segment_start; y < segment_stop; y++)
+    {
+        const pixel *const prev_row = (const pixel *)pv->ref[0]->plane[0].data + y * stride_prev;
+        const pixel *const cur_row  = (const pixel *)pv->ref[1]->plane[0].data + y * stride_cur;
+        const pixel *const next_row = (const pixel *)pv->ref[2]->plane[0].data + y * stride_next;
+        uint8_t *const mask_row = &pv->mask->plane[0].data[y * mask_stride];
+
+        int x = 0;
+        for (; x + 16 <= width8; x += 16)
+        {
+            const pixel *const cur = cur_row + x;
+            const uint8x16_t c = vld1q_u8(cur);
+            const uint8x16_t u = vld1q_u8(cur - stride_cur);
+            const uint8x16_t d = vld1q_u8(cur + stride_cur);
+
+            const uint8x16_t i1 = vsubq_u8(c, v64);
+            const uint8x16_t i2 = vsubq_u8(i1, v64);
+            const uint8x16_t i3 = vsubq_u8(i2, v64);
+
+            uint8x16_t below = vqtbl4q_u8(below0, c);
+            below = vqtbx4q_u8(below, below1, i1);
+            below = vqtbx4q_u8(below, below2, i2);
+            below = vqtbx4q_u8(below, below3, i3);
+            uint8x16_t above = vqtbl4q_u8(above0, c);
+            above = vqtbx4q_u8(above, above1, i1);
+            above = vqtbx4q_u8(above, above2, i2);
+            above = vqtbx4q_u8(above, above3, i3);
+
+            const uint8x16_t peak = vandq_u8(vcltq_u8(u, below), vcltq_u8(d, below));
+            const uint8x16_t trough = vandq_u8(vcgtq_u8(u, above), vcgtq_u8(d, above));
+            const uint32x4_t groups = vreinterpretq_u32_u8(vorrq_u8(peak, trough));
+            if (vmaxvq_u32(groups) == 0)
+            {
+                continue;
+            }
+
+            uint32_t group_bits[4];
+            vst1q_u32(group_bits, groups);
+            for (int k = 0; k < 4; k++)
+            {
+                if (group_bits[k])
+                {
+                    const int xx = x + 4 * k;
+                    FUNC(detect_gamma_group4)(pv, prev_row + xx, cur_row + xx,
+                                              next_row + xx, mask_row + xx,
+                                              stride_prev, stride_cur, stride_next);
+                }
+            }
+        }
+        for (; x < width8; x += 4)
+        {
+            FUNC(detect_gamma_group4)(pv, prev_row + x, cur_row + x,
+                                      next_row + x, mask_row + x,
+                                      stride_prev, stride_cur, stride_next);
+        }
+    }
+}
+#endif
+
 static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                               int segment_start, int segment_stop)
 {
@@ -205,6 +394,13 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     const uint32x4_t v_one = vdupq_n_u32(1);
     const uint32x4_t v_exhaustive_check = vdupq_n_u32(pv->force_exaustive_check);
 
+#if BIT_DEPTH <= 8
+    if (pv->gamma_prefilter)
+    {
+        tail_start = width & ~(4 * GAMMA_WINDOWS - 1);
+        FUNC(detect_gamma_prefiltered_segment)(pv, segment_start, segment_stop, tail_start);
+    }
+#endif
 
     // Each SIMD vector spans four adjacent columns; process two windows side by side.
     for (; tail_start <= width - 4 * GAMMA_WINDOWS; tail_start += 4 * GAMMA_WINDOWS)
