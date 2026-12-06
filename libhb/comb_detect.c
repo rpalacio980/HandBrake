@@ -599,8 +599,17 @@ static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
 // read from a row, including the border/padding byte at row[width]) are zero.
 static inline int mask_row_is_zero(const uint8_t *row, const int width)
 {
-    uint8x16_t acc = vdupq_n_u8(0);
     int x = 1;
+    for (; x <= width - 63; x += 64)
+    {
+        uint8x16_t lo = vorrq_u8(vld1q_u8(row + x), vld1q_u8(row + x + 16));
+        uint8x16_t hi = vorrq_u8(vld1q_u8(row + x + 32), vld1q_u8(row + x + 48));
+        if (vmaxvq_u8(vorrq_u8(lo, hi)) != 0)
+        {
+            return 0;
+        }
+    }
+    uint8x16_t acc = vdupq_n_u8(0);
     for (; x + 16 <= width + 1; x += 16)
     {
         acc = vorrq_u8(acc, vld1q_u8(&row[x]));
