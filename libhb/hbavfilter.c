@@ -18,6 +18,9 @@
 
 //#define HB_DEBUG_GRAPH 1
 
+// Upper bound on slice threads for video filter graphs
+#define HB_AVFILTER_MAX_THREADS 4
+
 struct hb_avfilter_graph_s
 {
     AVFilterGraph    * avgraph;
@@ -63,6 +66,19 @@ hb_avfilter_graph_init(hb_value_t * settings, hb_filter_init_t * init)
     {
         hb_error("hb_avfilter_graph_init: avfilter_graph_alloc failed");
         goto fail;
+    }
+
+    // Per-frame filter work here (crop/scale and similar) is small, so
+    // waking one slice thread per CPU core for every frame costs more in
+    // synchronization than it gains. Slice threading in libavfilter and
+    // libswscale is bit-exact with any thread count.
+    {
+        int nb_threads = hb_get_cpu_count();
+        if (nb_threads > HB_AVFILTER_MAX_THREADS)
+        {
+            nb_threads = HB_AVFILTER_MAX_THREADS;
+        }
+        graph->avgraph->nb_threads = nb_threads;
     }
 
 #if HB_DEBUG_GRAPH
