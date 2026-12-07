@@ -1285,12 +1285,19 @@ hb_buffer_t * hb_fifo_get_wait( hb_fifo_t * f )
     f->first  = b->next;
     b->next   = NULL;
     f->size  -= 1;
+    int signal_full = 0;
     if( f->wait_full && f->size == f->capacity - f->thresh )
     {
         f->wait_full = 0;
-        hb_cond_signal( f->cond_full );
+        signal_full = 1;
     }
     hb_unlock( f->lock );
+    if (signal_full)
+    {
+        // Signal after unlocking so the woken producer does not
+        // immediately block again on f->lock.
+        hb_cond_signal( f->cond_full );
+    }
 
     return b;
 }
@@ -1310,12 +1317,17 @@ hb_buffer_t * hb_fifo_get( hb_fifo_t * f )
     f->first  = b->next;
     b->next   = NULL;
     f->size  -= 1;
+    int signal_full = 0;
     if( f->wait_full && f->size == f->capacity - f->thresh )
     {
         f->wait_full = 0;
-        hb_cond_signal( f->cond_full );
+        signal_full = 1;
     }
     hb_unlock( f->lock );
+    if (signal_full)
+    {
+        hb_cond_signal( f->cond_full );
+    }
 
     return b;
 }
@@ -1424,12 +1436,19 @@ void hb_fifo_push_wait( hb_fifo_t * f, hb_buffer_t * b )
         f->size += 1;
         f->last  = f->last->next;
     }
+    int signal_empty = 0;
     if( f->wait_empty && f->size >= 1 )
     {
         f->wait_empty = 0;
-        hb_cond_signal( f->cond_empty );
+        signal_empty = 1;
     }
     hb_unlock( f->lock );
+    if (signal_empty)
+    {
+        // Signal after unlocking so the woken consumer does not
+        // immediately block again on f->lock.
+        hb_cond_signal( f->cond_empty );
+    }
 }
 
 // Appends the specified packet list to the end of the specified FIFO.
@@ -1461,12 +1480,17 @@ void hb_fifo_push( hb_fifo_t * f, hb_buffer_t * b )
         f->size += 1;
         f->last  = f->last->next;
     }
+    int signal_empty = 0;
     if( f->wait_empty && f->size >= 1 )
     {
         f->wait_empty = 0;
-        hb_cond_signal( f->cond_empty );
+        signal_empty = 1;
     }
     hb_unlock( f->lock );
+    if (signal_empty)
+    {
+        hb_cond_signal( f->cond_empty );
+    }
 }
 
 // Prepends the specified packet list to the start of the specified FIFO.
