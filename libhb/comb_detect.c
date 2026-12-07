@@ -177,6 +177,20 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
         {
             int block_score = 0;
 
+            if (block_width == 16 && block_height <= 255)
+            {
+                // Mask values are 0 or 1, so per-lane sums of up to 255 rows
+                // cannot overflow; reduce once per block instead of per row.
+                const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[y * stride + x];
+                uint8x16_t acc = vdupq_n_u8(0);
+                for (int block_y = 0; block_y < block_height; block_y++)
+                {
+                    acc = vaddq_u8(acc, vld1q_u8(mask_p));
+                    mask_p += stride;
+                }
+                block_score = vaddlvq_u8(acc);
+            }
+            else
             for (int block_y = 0; block_y < block_height; block_y++)
             {
                 const int my = y + block_y;
