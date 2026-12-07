@@ -172,18 +172,32 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
         {
             int block_score = 0;
 
-            for (int block_y = 0; block_y < block_height; block_y++)
+            if (block_width == 16)
             {
-                const int my = y + block_y;
-                const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[my * stride + x];
-
-                if (block_width == 16)
+                // Most blocks have no combed pixels; skip the per-row
+                // horizontal sums when the whole block is zero.
+                const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[y * stride + x];
+                uint8x16_t any = vdupq_n_u8(0);
+                for (int block_y = 0; block_y < block_height; block_y++)
                 {
-                    uint8x16_t mask = vld1q_u8(&mask_p[0]);
-                    block_score +=  vaddvq_u8(mask);
+                    any = vorrq_u8(any, vld1q_u8(&mask_p[block_y * stride]));
                 }
-                else
+                if (vmaxvq_u8(any) != 0)
                 {
+                    for (int block_y = 0; block_y < block_height; block_y++)
+                    {
+                        uint8x16_t mask = vld1q_u8(&mask_p[block_y * stride]);
+                        block_score +=  vaddvq_u8(mask);
+                    }
+                }
+            }
+            else
+            {
+                for (int block_y = 0; block_y < block_height; block_y++)
+                {
+                    const int my = y + block_y;
+                    const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[my * stride + x];
+
                     int block_x = 0;
                     for (; block_x < block_width-7; block_x += 8)
                     {
