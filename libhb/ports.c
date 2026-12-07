@@ -563,9 +563,53 @@ static int init_cpu_count()
     return cpu_count;
 }
 
+#if defined(SYS_MINGW)
+/*
+ * Opt the process out of Windows execution-speed power throttling
+ * (EcoQoS). A CLI encode launched without a visible/foreground window can
+ * otherwise be classified as background work and have its threads steered
+ * to efficiency cores or run at reduced clocks. This only affects
+ * scheduling/frequency, never the encoded output. Resolved dynamically so
+ * it is a no-op on Windows versions without SetProcessInformation.
+ */
+static void disable_power_throttling(void)
+{
+    typedef struct
+    {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } hb_power_throttling_state_t;
+    typedef BOOL (WINAPI *set_process_information_t)(HANDLE, int, LPVOID, DWORD);
+
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32 == NULL)
+    {
+        return;
+    }
+    set_process_information_t set_process_information =
+        (set_process_information_t)(void *)GetProcAddress(kernel32, "SetProcessInformation");
+    if (set_process_information == NULL)
+    {
+        return;
+    }
+
+    hb_power_throttling_state_t state;
+    state.Version     = 1; // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+    state.ControlMask = 0x1; // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+    state.StateMask   = 0; // explicitly disable throttling
+    set_process_information(GetCurrentProcess(), 4 /* ProcessPowerThrottling */,
+                            &state, sizeof(state));
+}
+#endif
+
 int hb_platform_init()
 {
     int result = 0;
+
+#if defined(SYS_MINGW)
+    disable_power_throttling();
+#endif
 
 #if defined(SYS_MINGW) && defined(PTW32_VERSION)
     result = !pthread_win32_process_attach_np();
