@@ -48,7 +48,11 @@ static void filter_loop( void * );
 // Video filter stages (e.g. comb detect -> decomb -> encoder) get a little
 // more slack so per-frame cost spikes in one stage do not stall its neighbours.
 #define FIFO_VIDEO_FILTER 8
-#define FIFO_VIDEO_FILTER_WAKE 7
+// A blocked producer is woken once the queue drains to capacity - wake.
+// Waking at half capacity (instead of at 1 frame) lets the producer refill
+// while the consumer still has frames queued, so it does not run dry.
+#define FIFO_VIDEO_FILTER_WAKE 4
+#define FIFO_VIDEO_SMALL_WAKE 8
 
 /**
  * Allocates work object and launches work thread with work_func.
@@ -1922,11 +1926,11 @@ static void do_job(hb_job_t *job)
     }
 
     job->fifo_in     = hb_fifo_init( FIFO_SMALL, FIFO_SMALL_WAKE );
-    job->fifo_raw    = hb_fifo_init( FIFO_SMALL, FIFO_SMALL_WAKE );
+    job->fifo_raw    = hb_fifo_init( FIFO_SMALL, FIFO_VIDEO_SMALL_WAKE );
     if (!job->indepth_scan)
     {
         // When doing subtitle indepth scan, the pipeline ends at sync
-        job->fifo_sync   = hb_fifo_init( FIFO_SMALL, FIFO_SMALL_WAKE );
+        job->fifo_sync   = hb_fifo_init( FIFO_SMALL, FIFO_VIDEO_SMALL_WAKE );
         job->fifo_render = NULL; // Attached to filter chain
         job->fifo_out    = hb_fifo_init( FIFO_LARGE, FIFO_LARGE_WAKE );
     }
