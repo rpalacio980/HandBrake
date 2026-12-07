@@ -237,6 +237,30 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         // Walk down the segment, reusing the spatial rows for each window.
         for (int y = segment_start; y < segment_stop; y++)
         {
+            float32x4_t down2_rows[GAMMA_WINDOWS];
+            uint32x4_t conditions[GAMMA_WINDOWS];
+
+            // Evaluate the spatial test for every window first so that rows with
+            // no candidate in any window cost a single reduction and branch.
+            for (int group = 0; group < GAMMA_WINDOWS; group++)
+            {
+                const float32x4_t center_vec = center_rows[group];
+                down2_rows[group] = FUNC(load_gamma4)(pv->gamma_lut, bottom_rows[group]);
+
+                float32x4_t up_diff1 = vsubq_f32(center_vec, up1_rows[group]);
+                float32x4_t down_diff1 = vsubq_f32(center_vec, down1_rows[group]);
+
+                uint32x4_t cond1 = vcgtq_f32(up_diff1, v_athresh);
+                uint32x4_t cond2 = vcgtq_f32(down_diff1, v_athresh);
+                uint32x4_t cond3 = vcltq_f32(up_diff1, v_athresh_neg);
+                uint32x4_t cond4 = vcltq_f32(down_diff1, v_athresh_neg);
+
+                uint32x4_t condition1 = vandq_u32(cond1, cond2);
+                uint32x4_t condition2 = vandq_u32(cond3, cond4);
+                conditions[group] = vorrq_u32(condition1, condition2);
+            }
+            const int any_candidate = vmaxvq_u32(vorrq_u32(conditions[0], conditions[1])) > 0;
+
             for (int group = 0; group < GAMMA_WINDOWS; group++)
             {
                 float32x4_t cur_up2_vec = up2_rows[group];
@@ -250,23 +274,12 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 float32x4_t prev_up_cache, prev_cache, prev_down_cache;
                 float32x4_t next_up_cache, next_cache, next_down_cache;
                 int temporal_y = temporal_rows[group];
-                float32x4_t cur_down2_vec = FUNC(load_gamma4)(pv->gamma_lut, bottom);
+                float32x4_t cur_down2_vec = down2_rows[group];
                 uint32_t mask32[4];
                 uint32x4_t mask_vec = vdupq_n_u32(0);
+                const uint32x4_t condition = conditions[group];
 
-                float32x4_t up_diff1 = vsubq_f32(cur_vec, cur_up1_vec);
-                float32x4_t down_diff1 = vsubq_f32(cur_vec, cur_down1_vec);
-
-                uint32x4_t cond1 = vcgtq_f32(up_diff1, v_athresh);
-                uint32x4_t cond2 = vcgtq_f32(down_diff1, v_athresh);
-                uint32x4_t cond3 = vcltq_f32(up_diff1, v_athresh_neg);
-                uint32x4_t cond4 = vcltq_f32(down_diff1, v_athresh_neg);
-
-                uint32x4_t condition1 = vandq_u32(cond1, cond2);
-                uint32x4_t condition2 = vandq_u32(cond3, cond4);
-                uint32x4_t condition = vorrq_u32(condition1, condition2);
-
-                if(vmaxvq_u32(condition) > 0)
+                if (any_candidate && vmaxvq_u32(condition) > 0)
                 {
                     uint32x4_t motion = vdupq_n_u32(0);
                     uint32x4_t motion1 = vdupq_n_u32(0);
