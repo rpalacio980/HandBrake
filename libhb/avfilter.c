@@ -82,6 +82,29 @@ static int avfilter_post_init( hb_filter_object_t * filter, hb_job_t * job )
     pv->output = pv->input;
     hb_avfilter_graph_update_init(pv->graph, &pv->output);
 
+    // Software-only stateless graph feeding the encoder directly: CFR
+    // duplicates (shared picture) can reuse the previous output.
+    if (pv->dedup_safe && pv->input.hw_pix_fmt == AV_PIX_FMT_NONE)
+    {
+        int count = hb_list_count(job->list_filter), pos = -1, last = 1;
+        for (int ii = 0; ii < count; ii++)
+        {
+            hb_filter_object_t *f = hb_list_item(job->list_filter, ii);
+            if (f == filter)
+            {
+                pos = ii;
+            }
+            else if (pos >= 0 && !f->skip)
+            {
+                last = 0;
+            }
+        }
+        if (pos >= 0 && last)
+        {
+            hb_avfilter_graph_enable_dedup(pv->graph);
+        }
+    }
+
     hb_buffer_list_clear(&pv->list);
 
     pv->delay = filter->output_immediately == 0;

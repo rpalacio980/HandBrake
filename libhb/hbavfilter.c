@@ -26,6 +26,16 @@ struct hb_avfilter_graph_s
     char             * settings;
     AVFrame          * frame;
     AVRational         out_time_base;
+    AVRational         in_time_base;
+
+    // Duplicate input reuse (stateless, one-in/one-out graphs only)
+    int                dedup;
+    int                dedup_expect;
+    int64_t            dedup_in_pts;
+    int64_t            dedup_in_duration;
+    AVFrame          * dedup_last_in;
+    AVFrame          * dedup_last_out;
+    AVFrame          * dedup_pending;
 
     int                in_samplerate;
     int                out_samplerate;
@@ -190,6 +200,8 @@ hb_avfilter_graph_init(hb_value_t * settings, hb_filter_init_t * init)
     }
 
     graph->out_time_base = graph->output->inputs[0]->time_base;
+    graph->in_time_base.num = init->time_base.num;
+    graph->in_time_base.den = init->time_base.den;
 
     if (par)
     {
@@ -369,8 +381,104 @@ void hb_avfilter_graph_close(hb_avfilter_graph_t ** _g)
     av_channel_layout_uninit(&graph->in_ch_layout);
     av_channel_layout_uninit(&graph->out_ch_layout);
     av_frame_free(&graph->frame);
+    av_frame_free(&graph->dedup_last_in);
+    av_frame_free(&graph->dedup_last_out);
+    av_frame_free(&graph->dedup_pending);
     free(graph);
     *_g = NULL;
+}
+
+void hb_avfilter_graph_enable_dedup(hb_avfilter_graph_t * graph)
+{
+    if (graph == NULL || graph->dedup ||
+        av_cmp_q(graph->in_time_base, graph->out_time_base) != 0)
+    {
+        return;
+    }
+    graph->dedup_last_in  = av_frame_alloc();
+    graph->dedup_last_out = av_frame_alloc();
+    graph->dedup_pending  = av_frame_alloc();
+    if (graph->dedup_last_in == NULL || graph->dedup_last_out == NULL ||
+        graph->dedup_pending == NULL)
+    {
+        av_frame_free(&graph->dedup_last_in);
+        av_frame_free(&graph->dedup_last_out);
+        av_frame_free(&graph->dedup_pending);
+        return;
+    }
+    graph->dedup = 1;
+}
+
+static void dedup_disable(hb_avfilter_graph_t * graph)
+{
+    graph->dedup = 0;
+    av_frame_unref(graph->dedup_last_in);
+    av_frame_unref(graph->dedup_last_out);
+}
+
+static int dict_equal(const AVDictionary *a, const AVDictionary *b)
+{
+    const AVDictionaryEntry *e = NULL;
+
+    if (av_dict_count(a) != av_dict_count(b))
+    {
+        return 0;
+    }
+    while ((e = av_dict_iterate(a, e)) != NULL)
+    {
+        const AVDictionaryEntry *o = av_dict_get(b, e->key, NULL, AV_DICT_MATCH_CASE);
+        if (o == NULL || strcmp(o->value, e->value))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// True when b references exactly the same picture memory and carries the
+// same properties as a (only pts/duration may differ), e.g. a CFR
+// duplicate produced by hb_buffer_shallow_dup().
+static int frames_share_content(const AVFrame *a, const AVFrame *b)
+{
+    if (a->buf[0] == NULL || b->buf[0] == NULL ||
+        a->hw_frames_ctx != NULL || b->hw_frames_ctx != NULL ||
+        a->nb_extended_buf != 0 || b->nb_extended_buf != 0 ||
+        a->extended_data != a->data || b->extended_data != b->data ||
+        a->format != b->format || a->width != b->width ||
+        a->height != b->height || a->flags != b->flags ||
+        a->repeat_pict != b->repeat_pict || a->pict_type != b->pict_type ||
+        a->color_primaries != b->color_primaries ||
+        a->color_trc != b->color_trc || a->colorspace != b->colorspace ||
+        a->color_range != b->color_range ||
+        a->chroma_location != b->chroma_location ||
+        av_cmp_q(a->sample_aspect_ratio, b->sample_aspect_ratio) != 0 ||
+        a->crop_top != b->crop_top || a->crop_bottom != b->crop_bottom ||
+        a->crop_left != b->crop_left || a->crop_right != b->crop_right ||
+        a->nb_side_data != b->nb_side_data)
+    {
+        return 0;
+    }
+    for (int ii = 0; ii < AV_NUM_DATA_POINTERS; ii++)
+    {
+        if (a->data[ii] != b->data[ii] || a->linesize[ii] != b->linesize[ii] ||
+            (a->buf[ii] == NULL) != (b->buf[ii] == NULL) ||
+            (a->buf[ii] != NULL && a->buf[ii]->buffer != b->buf[ii]->buffer))
+        {
+            return 0;
+        }
+    }
+    for (int ii = 0; ii < a->nb_side_data; ii++)
+    {
+        const AVFrameSideData *sa = a->side_data[ii], *sb = b->side_data[ii];
+        if (sa->type != sb->type || sa->data != sb->data ||
+            sa->size != sb->size || sa->buf == NULL || sb->buf == NULL ||
+            sa->buf->buffer != sb->buf->buffer ||
+            !dict_equal(sa->metadata, sb->metadata))
+        {
+            return 0;
+        }
+    }
+    return dict_equal(a->metadata, b->metadata);
 }
 
 void hb_avfilter_graph_update_init(hb_avfilter_graph_t * graph,
@@ -405,11 +513,39 @@ int hb_avfilter_add_buf(hb_avfilter_graph_t * graph, hb_buffer_t ** buf_in)
     if (buf_in != NULL && *buf_in != NULL)
     {
         hb_video_buffer_to_avframe(graph->frame, buf_in);
+        if (graph->dedup)
+        {
+            // A stateless graph maps identical pictures to identical
+            // output, so a duplicate input reuses the previous output.
+            if (graph->dedup_last_out->buf[0] != NULL &&
+                graph->dedup_pending->buf[0] == NULL &&
+                frames_share_content(graph->dedup_last_in, graph->frame) &&
+                av_frame_ref(graph->dedup_pending, graph->dedup_last_out) >= 0)
+            {
+                graph->dedup_pending->pts      = graph->frame->pts;
+                graph->dedup_pending->duration = graph->frame->duration;
+                av_frame_unref(graph->frame);
+                return 0;
+            }
+            av_frame_unref(graph->dedup_last_in);
+            av_frame_unref(graph->dedup_last_out);
+            if (av_frame_ref(graph->dedup_last_in, graph->frame) < 0)
+            {
+                dedup_disable(graph);
+            }
+            graph->dedup_expect      = 1;
+            graph->dedup_in_pts      = graph->frame->pts;
+            graph->dedup_in_duration = graph->frame->duration;
+        }
         ret = av_buffersrc_add_frame(graph->input, graph->frame);
         av_frame_unref(graph->frame);
     }
     else
     {
+        if (graph->dedup)
+        {
+            dedup_disable(graph);
+        }
         ret = av_buffersrc_add_frame(graph->input, NULL);
     }
 
@@ -418,9 +554,32 @@ int hb_avfilter_add_buf(hb_avfilter_graph_t * graph, hb_buffer_t ** buf_in)
 
 hb_buffer_t * hb_avfilter_get_buf(hb_avfilter_graph_t * graph)
 {
+    if (graph->dedup_pending != NULL && graph->dedup_pending->buf[0] != NULL)
+    {
+        hb_buffer_t *buf = hb_avframe_to_video_buffer(graph->dedup_pending, graph->out_time_base);
+        av_frame_unref(graph->dedup_pending);
+        return buf;
+    }
+
     int result = av_buffersink_get_frame(graph->output, graph->frame);
     if (result >= 0)
     {
+        if (graph->dedup)
+        {
+            // Reuse is only valid while every input yields exactly one
+            // output carrying the input's timestamps unchanged.
+            if (graph->dedup_expect &&
+                graph->frame->pts == graph->dedup_in_pts &&
+                graph->frame->duration == graph->dedup_in_duration &&
+                av_frame_ref(graph->dedup_last_out, graph->frame) >= 0)
+            {
+                graph->dedup_expect = 0;
+            }
+            else
+            {
+                dedup_disable(graph);
+            }
+        }
         hb_buffer_t *buf = hb_avframe_to_video_buffer(graph->frame, graph->out_time_base);
         av_frame_unref(graph->frame);
         return buf;
@@ -554,8 +713,23 @@ void hb_avfilter_combine( hb_list_t * list)
                 avpv->input = pv->input;
 
                 avfilter->settings = hb_value_array_init();
+                avpv->dedup_safe = 1;
                 hb_list_insert(list, ii, avfilter);
                 ii++;
+            }
+
+            switch (filter->id)
+            {
+                case HB_FILTER_CROP_SCALE:
+                case HB_FILTER_PAD:
+                case HB_FILTER_ROTATE:
+                case HB_FILTER_FORMAT:
+                    break;
+                default:
+                {
+                    hb_filter_private_t * avpv = avfilter->private_data;
+                    avpv->dedup_safe = 0;
+                } break;
             }
 
 #if HB_PROJECT_FEATURE_QSV || HB_PROJECT_FEATURE_MF || HB_PROJECT_FEATURE_VCE

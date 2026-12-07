@@ -27,6 +27,9 @@ struct hb_filter_private_s
     hb_filter_init_t      output;
 
     int                   delay;
+
+    // Set by hb_avfilter_combine when every merged filter is stateless
+    int                   dedup_safe;
 };
 
 int  hb_avfilter_null_work( hb_filter_object_t * filter,

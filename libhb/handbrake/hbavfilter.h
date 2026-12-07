@@ -23,6 +23,11 @@ hb_avfilter_audio_graph_init(hb_value_t *settings, hb_filter_init_t *init);
 
 void    hb_avfilter_graph_close(hb_avfilter_graph_t ** _g);
 
+// Reuse the previous output for inputs that share the previous input's
+// picture.  Only valid for stateless graphs whose output is not modified
+// in place downstream.
+void    hb_avfilter_graph_enable_dedup(hb_avfilter_graph_t * graph);
+
 const char *
 hb_avfilter_graph_settings(hb_avfilter_graph_t * graph);
 
