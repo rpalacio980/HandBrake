@@ -137,7 +137,21 @@ static void FUNC(apply_mask)(hb_filter_private_t *pv, hb_buffer_t *b)
 #if defined(__aarch64__)
 static inline float32x4_t FUNC(load_gamma4)(const float *lut, const pixel *source)
 {
+    // Fetch the four adjacent pixels with one unaligned load and extract the
+    // LUT indices in registers instead of issuing four narrow loads.
+#if defined(__AARCH64EB__)
     return (float32x4_t){lut[source[0]], lut[source[1]], lut[source[2]], lut[source[3]]};
+#elif BIT_DEPTH > 8
+    uint64_t packed;
+    memcpy(&packed, source, sizeof(packed));
+    return (float32x4_t){lut[(uint16_t)packed], lut[(uint16_t)(packed >> 16)],
+                         lut[(uint16_t)(packed >> 32)], lut[(uint16_t)(packed >> 48)]};
+#else
+    uint32_t packed;
+    memcpy(&packed, source, sizeof(packed));
+    return (float32x4_t){lut[(uint8_t)packed], lut[(uint8_t)(packed >> 8)],
+                         lut[(uint8_t)(packed >> 16)], lut[(uint8_t)(packed >> 24)]};
+#endif
 }
 
 static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
