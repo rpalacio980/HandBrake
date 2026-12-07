@@ -45,6 +45,10 @@ static void filter_loop( void * );
 #define FIFO_SMALL_WAKE 15
 #define FIFO_MINI 4
 #define FIFO_MINI_WAKE 3
+// Video filter stages (e.g. comb detect -> decomb -> encoder) get a little
+// more slack so per-frame cost spikes in one stage do not stall its neighbours.
+#define FIFO_VIDEO_FILTER 8
+#define FIFO_VIDEO_FILTER_WAKE 7
 
 /**
  * Allocates work object and launches work thread with work_func.
@@ -2157,7 +2161,7 @@ static void do_job(hb_job_t *job)
                 if (!filter->skip)
                 {
                     filter->fifo_in = fifo_in;
-                    filter->fifo_out = hb_fifo_init(FIFO_MINI, FIFO_MINI_WAKE);
+                    filter->fifo_out = hb_fifo_init(FIFO_VIDEO_FILTER, FIFO_VIDEO_FILTER_WAKE);
                     fifo_in = filter->fifo_out;
                 }
             }
