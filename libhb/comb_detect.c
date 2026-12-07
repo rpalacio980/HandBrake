@@ -73,6 +73,12 @@ struct hb_filter_private_s
     int                comb32detect_min;
     int                comb32detect_max;
     float             *gamma_lut;
+    // 8-bit exact integer form of the gamma spatial pre-check:
+    // (lut[c] - lut[u] >  athresh) <=> u < gamma_cond_lt[c]
+    // (lut[c] - lut[u] < -athresh) <=> u > gamma_cond_gt[c]
+    uint8_t            gamma_cond_lt[256];
+    uint8_t            gamma_cond_gt[256];
+    int                gamma_cond_ok;
 
     int                comb_detect_ready;
     int                force_exaustive_check;
@@ -1081,6 +1087,49 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+#if defined(__aarch64__)
+static void build_gamma_cond_tables(hb_filter_private_t *pv)
+{
+    pv->gamma_cond_ok = 0;
+    if (pv->depth != 8 || !(pv->gamma_spatial_threshold >= 0.0f))
+    {
+        return;
+    }
+
+    const float *lut = pv->gamma_lut;
+    const float athresh = pv->gamma_spatial_threshold;
+    for (int c = 0; c < 256; c++)
+    {
+        int lt = 0;
+        while (lt < 256 && lut[c] - lut[lt] > athresh)
+        {
+            lt++;
+        }
+        int gt = 255;
+        while (gt >= 0 && lut[c] - lut[gt] < -athresh)
+        {
+            gt--;
+        }
+        if (lt > 255 || gt < 0)
+        {
+            return;
+        }
+        // Only use the integer form if it matches the float test exactly
+        for (int u = 0; u < 256; u++)
+        {
+            const float diff = lut[c] - lut[u];
+            if ((diff > athresh) != (u < lt) || (diff < -athresh) != (u > gt))
+            {
+                return;
+            }
+        }
+        pv->gamma_cond_lt[c] = (uint8_t)lt;
+        pv->gamma_cond_gt[c] = (uint8_t)gt;
+    }
+    pv->gamma_cond_ok = 1;
+}
+#endif
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1158,6 +1207,9 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->gamma_motion_threshold    = (float)pv->motion_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold   = (float)pv->spatial_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold6  = 6 * pv->gamma_spatial_threshold;
+#if defined(__aarch64__)
+    build_gamma_cond_tables(pv);
+#endif
     pv->spatial_threshold_squared = pv->spatial_threshold * pv->spatial_threshold;
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;
