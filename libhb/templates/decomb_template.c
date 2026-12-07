@@ -576,6 +576,123 @@ static void FUNC(eedi2_planer)(hb_filter_private_t *pv)
         }
 #endif
 
+#if BIT_DEPTH <= 8 && defined(__aarch64__) && !defined(__APPLE__)
+#define YADIF_CUBIC_NEON_8 1
+
+// Same as cubic_interpolate_pixel_8: crop_table[(r / 40) + 1024] equals
+// clamp(r, 0, ...) / 40 limited to 255, since r is in [-1530, 11730].
+static inline int16x8_t yadif_cubic_neon_8(uint8x8_t y0, uint8x8_t y1,
+                                           uint8x8_t y2, uint8x8_t y3)
+{
+    int16x8_t r = vreinterpretq_s16_u16(vaddl_u8(y1, y2));
+    r = vmulq_n_s16(r, 23);
+    r = vmlsq_n_s16(r, vreinterpretq_s16_u16(vaddl_u8(y0, y3)), 3);
+    const uint16x8_t u = vreinterpretq_u16_s16(vmaxq_s16(r, vdupq_n_s16(0)));
+    // floor(u * 52429 / 2^21) == u / 40 for 0 <= u <= 11730
+    const uint32x4_t lo = vmull_n_u16(vget_low_u16(u),  52429);
+    const uint32x4_t hi = vmull_n_u16(vget_high_u16(u), 52429);
+    const uint16x8_t q = vcombine_u16(vshrn_n_u32(lo, 16), vshrn_n_u32(hi, 16));
+    return vreinterpretq_s16_u16(vminq_u16(vshrq_n_u16(q, 5), vdupq_n_u16(255)));
+}
+
+static inline int16x8_t yadif_abd3_neon_8(const uint8_t *a0, const uint8_t *b0,
+                                          const uint8_t *a1, const uint8_t *b1,
+                                          const uint8_t *a2, const uint8_t *b2)
+{
+    uint16x8_t s = vabdl_u8(vld1_u8(a0), vld1_u8(b0));
+    s = vabal_u8(s, vld1_u8(a1), vld1_u8(b1));
+    s = vabal_u8(s, vld1_u8(a2), vld1_u8(b2));
+    return vreinterpretq_s16_u16(s);
+}
+
+// Vector form of the 8-bit yadif_filter_line body for the cubic, non-EEDI2,
+// non-vertical-edge case at x positions where the YADIF_CHECK runs.
+// Bit-exact with the scalar code.
+static void yadif_filter_line_cubic_neon_8(uint8_t *dst,
+                                           const uint8_t *prev, const uint8_t *cur,
+                                           const uint8_t *next, const uint8_t *prev2,
+                                           const uint8_t *next2,
+                                           const ptrdiff_t sp, const ptrdiff_t sc,
+                                           const ptrdiff_t sn, const ptrdiff_t sp2,
+                                           const ptrdiff_t sn2, const int count)
+{
+    for (int x = 0; x < count; x += 8)
+    {
+        const uint8_t *U  = cur - sc + x;
+        const uint8_t *D  = cur + sc + x;
+        const uint8_t *U3 = cur - 3 * sc + x;
+        const uint8_t *D3 = cur + 3 * sc + x;
+        const uint8_t *p  = prev  + x;
+        const uint8_t *n  = next  + x;
+        const uint8_t *p2 = prev2 + x;
+        const uint8_t *n2 = next2 + x;
+
+        const uint8x8_t c8 = vld1_u8(U);
+        const uint8x8_t e8 = vld1_u8(D);
+        const uint8x8_t p2_8 = vld1_u8(p2);
+        const uint8x8_t n2_8 = vld1_u8(n2);
+
+        const int16x8_t c = vreinterpretq_s16_u16(vmovl_u8(c8));
+        const int16x8_t e = vreinterpretq_s16_u16(vmovl_u8(e8));
+        const int16x8_t d = vreinterpretq_s16_u16(vmovl_u8(vhadd_u8(p2_8, n2_8)));
+
+        const uint16x8_t td0 = vmovl_u8(vshr_n_u8(vabd_u8(p2_8, n2_8), 1));
+        const uint16x8_t td1 = vshrq_n_u16(vabal_u8(vabdl_u8(vld1_u8(p - sp), c8),
+                                                    vld1_u8(p + sp), e8), 1);
+        const uint16x8_t td2 = vshrq_n_u16(vabal_u8(vabdl_u8(vld1_u8(n - sn), c8),
+                                                    vld1_u8(n + sn), e8), 1);
+        int16x8_t diff = vreinterpretq_s16_u16(vmaxq_u16(vmaxq_u16(td0, td1), td2));
+
+        // Spatial prediction with the edge-directed YADIF_CHECK selection
+        int16x8_t score = vsubq_s16(yadif_abd3_neon_8(U - 1, D - 1, U, D, U + 1, D + 1),
+                                    vdupq_n_s16(1));
+        int16x8_t pred = yadif_cubic_neon_8(vld1_u8(U3), c8, e8, vld1_u8(D3));
+
+        const int16x8_t s_m1 = yadif_abd3_neon_8(U - 2, D, U - 1, D + 1, U, D + 2);
+        const uint16x8_t m_m1 = vcltq_s16(s_m1, score);
+        score = vbslq_s16(m_m1, s_m1, score);
+        pred  = vbslq_s16(m_m1, yadif_cubic_neon_8(vld1_u8(U3 - 3), vld1_u8(U - 1),
+                                                   vld1_u8(D + 1), vld1_u8(D3 + 3)), pred);
+
+        const int16x8_t s_m2 = yadif_abd3_neon_8(U - 3, D + 1, U - 2, D + 2, U - 1, D + 3);
+        const uint16x8_t m_m2 = vandq_u16(m_m1, vcltq_s16(s_m2, score));
+        score = vbslq_s16(m_m2, s_m2, score);
+        pred  = vbslq_s16(m_m2, yadif_cubic_neon_8(vhadd_u8(vld1_u8(U3 - 4), vld1_u8(U - 4)),
+                                                   vld1_u8(U - 2), vld1_u8(D + 2),
+                                                   vhadd_u8(vld1_u8(D3 + 4), vld1_u8(D + 4))), pred);
+
+        const int16x8_t s_p1 = yadif_abd3_neon_8(U, D - 2, U + 1, D - 1, U + 2, D);
+        const uint16x8_t m_p1 = vcltq_s16(s_p1, score);
+        score = vbslq_s16(m_p1, s_p1, score);
+        pred  = vbslq_s16(m_p1, yadif_cubic_neon_8(vld1_u8(U3 + 3), vld1_u8(U + 1),
+                                                   vld1_u8(D - 1), vld1_u8(D3 - 3)), pred);
+
+        const int16x8_t s_p2 = yadif_abd3_neon_8(U + 1, D - 3, U + 2, D - 2, U + 3, D - 1);
+        const uint16x8_t m_p2 = vandq_u16(m_p1, vcltq_s16(s_p2, score));
+        pred  = vbslq_s16(m_p2, yadif_cubic_neon_8(vhadd_u8(vld1_u8(U3 + 4), vld1_u8(U + 4)),
+                                                   vld1_u8(U + 2), vld1_u8(D - 2),
+                                                   vhadd_u8(vld1_u8(D3 - 4), vld1_u8(D - 4))), pred);
+
+        // Temporal limit using the adjacent fields
+        const int16x8_t b = vreinterpretq_s16_u16(vmovl_u8(vhadd_u8(vld1_u8(p2 - 2 * sp2),
+                                                                    vld1_u8(n2 - 2 * sn2))));
+        const int16x8_t f = vreinterpretq_s16_u16(vmovl_u8(vhadd_u8(vld1_u8(p2 + 2 * sp2),
+                                                                    vld1_u8(n2 + 2 * sn2))));
+        const int16x8_t de = vsubq_s16(d, e);
+        const int16x8_t dc = vsubq_s16(d, c);
+        const int16x8_t bc = vsubq_s16(b, c);
+        const int16x8_t fe = vsubq_s16(f, e);
+        const int16x8_t mx = vmaxq_s16(vmaxq_s16(de, dc), vminq_s16(bc, fe));
+        const int16x8_t mn = vminq_s16(vminq_s16(de, dc), vmaxq_s16(bc, fe));
+        diff = vmaxq_s16(vmaxq_s16(diff, mn), vnegq_s16(mx));
+
+        // diff >= 0, so this matches the scalar if/else-if clamp
+        pred = vminq_s16(vmaxq_s16(pred, vsubq_s16(d, diff)), vaddq_s16(d, diff));
+        vst1_u8(dst + x, vqmovun_s16(pred));
+    }
+}
+#endif
+
 static void FUNC(yadif_filter_line)(const hb_filter_private_t *pv,
                                     pixel             *dst,
                                     const pixel       *prev,
@@ -625,8 +742,29 @@ static void FUNC(yadif_filter_line)(const hb_filter_private_t *pv,
     // Else, the margin needed is 1 + ABS(param).
     const int margin = pv->mode & MODE_DECOMB_CUBIC ? 3 : 2;
 
+#if defined(YADIF_CUBIC_NEON_8) && BIT_DEPTH <= 8
+    // Vector span: x in [margin + 1, width - margin - 2] with margin == 3
+    const int simd_count = (!eedi2_mode && (pv->mode & MODE_DECOMB_CUBIC) &&
+                            !vertical_edge && width >= 16) ? ((width - 8) & ~7) : 0;
+#endif
+
     for (int x = 0; x < width; x++)
     {
+#if defined(YADIF_CUBIC_NEON_8) && BIT_DEPTH <= 8
+        if (x == 4 && simd_count > 0)
+        {
+            yadif_filter_line_cubic_neon_8(dst, prev, cur, next, prev2, next2,
+                                           stride_prev, stride_cur, stride_next,
+                                           stride_prev2, stride_next2, simd_count);
+            x     += simd_count;
+            dst   += simd_count;
+            cur   += simd_count;
+            prev  += simd_count;
+            next  += simd_count;
+            prev2 += simd_count;
+            next2 += simd_count;
+        }
+#endif
         // Pixel above
         const int c = cur[stride_cur_p];
         // Temporal average: the current location in the adjacent fields
