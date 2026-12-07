@@ -42,6 +42,8 @@ typedef struct comb_detect_thread_arg_s
     int segment_start[3];
     int segment_height[3];
     uint8_t *fused_rows;
+    // Nonzero when a ring row's bytes 2..width-1 may be nonzero.
+    uint8_t fused_dirty[12];
 } comb_detect_thread_arg_t;
 
 struct hb_filter_private_s
@@ -100,6 +102,8 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+    // Nonzero when a mask_filtered row's bytes 2..width-1 may be nonzero.
+    uint8_t           *fused_filtered_dirty;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -646,6 +650,8 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
     uint8_t *temp         = pv->mask_temp->plane[0].data;
     uint8_t *filtered     = pv->mask_filtered->plane[0].data;
     uint8_t *ring         = thread_args->fused_rows;
+    uint8_t *dirty        = thread_args->fused_dirty;
+    uint8_t *filtered_dirty = pv->fused_filtered_dirty;
 
     // Stage 0: filter -> mask_temp, 1: erode -> mask_filtered, 2: dilate -> mask_temp
     uint8_t *const stage_dst[3] = { temp, filtered, temp };
@@ -660,6 +666,12 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             stage_dst[stage] + (r) * stride : FUSED_SLOT(stage, r))
 #define FUSED_ZERO(stage, r) (((r) == 0 || (r) == height - 1) ? \
             mask_row_is_zero(stage_dst[stage] + (r) * stride, width) : zero[stage][(r) & 3])
+// Ring rows keep their bytes between uses (and frames), so a row whose body
+// is already known to be zero does not need to be cleared again.
+#define FUSED_CLEAR(stage, r, dst) do { \
+            uint8_t *d_ = &dirty[(stage) * 4 + ((r) & 3)]; \
+            if (*d_) { if (width > 2) memset((dst) + 2, 0, width - 2); *d_ = 0; } \
+        } while (0)
 
     for (int t = start - 3; t <= stop + 2; t++)
     {
@@ -676,13 +688,14 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             const uint8_t *m = mask + r * stride;
             if (mask_row_is_zero(m, width))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                FUSED_CLEAR(0, r, dst);
                 zero[0][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
             {
                 mask_filter_row(m - stride + 1, m + 1, m + stride + 1, dst + 1, width);
                 zero[0][r & 3] = mask_row_is_zero(dst, width);
+                dirty[0 * 4 + (r & 3)] = !zero[0][r & 3];
             }
         }
 
@@ -694,7 +707,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
             if (FUSED_ZERO(0, r))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                FUSED_CLEAR(1, r, dst);
                 zero[1][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
@@ -702,6 +715,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
                 mask_erode_row(FUSED_ROW(0, r - 1) + 1, FUSED_ROW(0, r) + 1,
                                FUSED_ROW(0, r + 1) + 1, dst + 1, width);
                 zero[1][r & 3] = mask_row_is_zero(dst, width);
+                dirty[1 * 4 + (r & 3)] = !zero[1][r & 3];
             }
         }
 
@@ -713,7 +727,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
             if (FUSED_ZERO(1, r - 1) && FUSED_ZERO(1, r) && FUSED_ZERO(1, r + 1))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                FUSED_CLEAR(2, r, dst);
                 zero[2][r & 3] = (dst[1] | dst[width]) == 0;
             }
             else
@@ -721,6 +735,7 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
                 mask_dilate_row(FUSED_ROW(1, r - 1) + 1, FUSED_ROW(1, r) + 1,
                                 FUSED_ROW(1, r + 1) + 1, dst + 1, width);
                 zero[2][r & 3] = mask_row_is_zero(dst, width);
+                dirty[2 * 4 + (r & 3)] = !zero[2][r & 3];
             }
         }
 
@@ -730,18 +745,24 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             dst = filtered + r * stride;
             if (FUSED_ZERO(2, r))
             {
-                if (width > 2) memset(dst + 2, 0, width - 2);
+                if (filtered_dirty[r])
+                {
+                    if (width > 2) memset(dst + 2, 0, width - 2);
+                    filtered_dirty[r] = 0;
+                }
             }
             else
             {
                 mask_erode_row(FUSED_ROW(2, r - 1) + 1, FUSED_ROW(2, r) + 1,
                                FUSED_ROW(2, r + 1) + 1, dst + 1, width);
+                filtered_dirty[r] = 1;
             }
         }
     }
 #undef FUSED_SLOT
 #undef FUSED_ROW
 #undef FUSED_ZERO
+#undef FUSED_CLEAR
 }
 #endif
 
@@ -1505,7 +1526,9 @@ static int comb_detect_init(hb_filter_object_t *filter,
             // the NEON row kernels' reads past the last column.
             pv->fused_row_size = (pv->mask->plane[0].stride + 64 + 63) & ~63;
             pv->fused_rows = calloc((size_t)pv->cpu_count * 12, pv->fused_row_size);
-            pv->fused_erode_dilate = pv->fused_rows != NULL;
+            pv->fused_filtered_dirty = calloc(pv->mask->plane[0].height, 1);
+            pv->fused_erode_dilate = pv->fused_rows != NULL &&
+                                     pv->fused_filtered_dirty != NULL;
         }
 #endif
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
@@ -1675,6 +1698,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+    free(pv->fused_filtered_dirty);
 
     hb_buffer_list_close(&pv->out_list);
 
