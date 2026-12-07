@@ -42,6 +42,7 @@ typedef struct comb_detect_thread_arg_s
     int segment_start[3];
     int segment_height[3];
     uint8_t *fused_rows;
+    int *fused_acc;
 } comb_detect_thread_arg_t;
 
 struct hb_filter_private_s
@@ -63,6 +64,7 @@ struct hb_filter_private_s
     int               *block_score;
     int                comb_check_complete;
     int                comb_check_nthreads;
+    int                block_score_count;
 
     // Computed parameters
     float              gamma_motion_threshold;
@@ -100,6 +102,12 @@ struct hb_filter_private_s
     int                fused_erode_dilate;
     uint8_t           *fused_rows;
     int                fused_row_size;
+
+    // Filtered block check fused into the same pass; straddling bands are
+    // finished on the caller thread from per-boundary partial sums.
+    int                fused_check;
+    int                fused_nbx;
+    int               *fused_check_buf;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -613,6 +621,103 @@ static inline int mask_row_is_zero(const uint8_t *row, const int width)
     return rest == 0;
 }
 
+// Same per-row block sum as check_filtered_combing_mask().
+static inline int fused_block_row_sum(const uint8_t *mask_p, const int block_width)
+{
+    if (block_width == 16)
+    {
+        return vaddvq_u8(vld1q_u8(mask_p));
+    }
+    int sum = 0;
+    int block_x = 0;
+    for (; block_x < block_width-7; block_x += 8)
+    {
+        sum += vaddv_u8(vld1_u8(&mask_p[block_x]));
+    }
+    for (; block_x < block_width; block_x++)
+    {
+        sum += mask_p[block_x];
+    }
+    return sum;
+}
+
+// Same block decision as check_filtered_combing_mask(); returns 1 when the
+// check is complete.
+static inline int fused_eval_block(hb_filter_private_t *pv, int slot,
+                                   int x, int y, int block_score)
+{
+    if (pv->comb_check_complete)
+    {
+        return 1;
+    }
+    if (block_score >= (pv->block_threshold / 2))
+    {
+        pv->mask_box_x = x;
+        pv->mask_box_y = y;
+
+        pv->block_score[slot] = block_score;
+        if (block_score > pv->block_threshold)
+        {
+            pv->comb_check_complete = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Accumulates mask_filtered row r (NULL when the row is known to be zero)
+ * into the thread's per-block sums for the current block band and, at the
+ * band's last row in this segment, scores the band. Bands that cross a
+ * segment boundary are stored as partial sums and scored by the caller
+ * thread after the taskset cycle.
+ */
+static inline void fused_check_row(hb_filter_private_t *pv, int *acc,
+                                   int segment, int seg_start, int seg_stop,
+                                   int r, const uint8_t *row, int *done)
+{
+    if (*done)
+    {
+        return;
+    }
+    const int bw = pv->block_width;
+    const int bh = pv->block_height;
+    const int nbx = pv->fused_nbx;
+    if (row != NULL)
+    {
+        for (int bx = 0; bx < nbx; bx++)
+        {
+            acc[bx] += fused_block_row_sum(row + bx * bw, bw);
+        }
+    }
+    if ((r + 1) % bh != 0 && r != seg_stop - 1)
+    {
+        return;
+    }
+    const int y0 = r / bh * bh;
+    if (y0 + bh <= pv->mask_filtered->plane[0].height)
+    {
+        if (y0 >= seg_start && y0 + bh <= seg_stop)
+        {
+            for (int bx = 0; bx < nbx; bx++)
+            {
+                if (fused_eval_block(pv, segment, bx * bw, y0, acc[bx]))
+                {
+                    *done = 1;
+                    return;
+                }
+            }
+        }
+        else
+        {
+            const int part = y0 < seg_start ? segment * 2 + 1 : (segment + 1) * 2;
+            memcpy(pv->fused_check_buf + (size_t)(pv->cpu_count + part) * nbx,
+                   acc, sizeof(int) * nbx);
+        }
+    }
+    memset(acc, 0, sizeof(int) * nbx);
+}
+
 /*
  * Runs mask filter, erode, dilate and erode for one segment in a single pass.
  * Each stage's rows are produced into a small per-thread ring of rows that
@@ -637,9 +742,23 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
     const int segment_stop  = segment_start + thread_args->segment_height[0];
     const int start = segment_start == 0 ? 1 : segment_start;
     const int stop  = segment_stop == height ? height - 1 : segment_stop;
+
+    const int segment = thread_args->arg.segment;
+    const int check = pv->fused_check;
+    int *acc = thread_args->fused_acc;
+    int check_done = 0;
+    if (check)
+    {
+        memset(acc, 0, sizeof(int) * pv->fused_nbx);
+        for (int r = segment_start; r < start && r < segment_stop; r++)
+        {
+            fused_check_row(pv, acc, segment, segment_start, segment_stop, r,
+                            pv->mask_filtered->plane[0].data + r * stride, &check_done);
+        }
+    }
     if (start >= stop)
     {
-        return;
+        goto check_tail;
     }
 
     const uint8_t *mask   = pv->mask->plane[0].data;
@@ -731,17 +850,68 @@ static void mask_filter_erode_dilate_work(void *thread_args_v)
             if (FUSED_ZERO(2, r))
             {
                 if (width > 2) memset(dst + 2, 0, width - 2);
+                if (check)
+                {
+                    fused_check_row(pv, acc, segment, segment_start, segment_stop,
+                                    r, NULL, &check_done);
+                }
             }
             else
             {
                 mask_erode_row(FUSED_ROW(2, r - 1) + 1, FUSED_ROW(2, r) + 1,
                                FUSED_ROW(2, r + 1) + 1, dst + 1, width);
+                if (check)
+                {
+                    fused_check_row(pv, acc, segment, segment_start, segment_stop,
+                                    r, dst, &check_done);
+                }
             }
         }
     }
 #undef FUSED_SLOT
 #undef FUSED_ROW
 #undef FUSED_ZERO
+
+check_tail:
+    if (check)
+    {
+        for (int r = FFMAX(start, stop); r < segment_stop; r++)
+        {
+            fused_check_row(pv, acc, segment, segment_start, segment_stop, r,
+                            pv->mask_filtered->plane[0].data + r * stride, &check_done);
+        }
+    }
+}
+
+// Scores the block bands that cross fused segment boundaries.
+static void fused_check_boundaries(hb_filter_private_t *pv)
+{
+    const int bw = pv->block_width;
+    const int bh = pv->block_height;
+    const int nbx = pv->fused_nbx;
+    const int height = pv->mask_filtered->plane[0].height;
+    const int *parts = pv->fused_check_buf + (size_t)pv->cpu_count * nbx;
+
+    for (int k = 1; k < pv->cpu_count; k++)
+    {
+        const comb_detect_thread_arg_t *thread_args =
+            taskset_thread_args(&pv->mask_filter_taskset, k);
+        const int s = thread_args->segment_start[0];
+        const int y0 = s / bh * bh;
+        if (y0 == s || y0 + bh > height)
+        {
+            continue;
+        }
+        const int *top    = parts + (size_t)(k * 2) * nbx;
+        const int *bottom = parts + (size_t)(k * 2 + 1) * nbx;
+        for (int bx = 0; bx < nbx; bx++)
+        {
+            if (fused_eval_block(pv, pv->cpu_count, bx * bw, y0, top[bx] + bottom[bx]))
+            {
+                return;
+            }
+        }
+    }
 }
 #endif
 
@@ -1196,7 +1366,7 @@ static void store_ref(hb_filter_private_t *pv, hb_buffer_t *b)
 static void reset_combing_results(hb_filter_private_t *pv)
 {
     pv->comb_check_complete = 0;
-    for (int ii = 0; ii < pv->comb_check_nthreads; ii++)
+    for (int ii = 0; ii < pv->block_score_count; ii++)
     {
        pv->block_score[ii] = 0;
     }
@@ -1205,7 +1375,7 @@ static void reset_combing_results(hb_filter_private_t *pv)
 static int check_combing_results(hb_filter_private_t *pv)
 {
     int combed = HB_COMB_NONE;
-    for (int ii = 0; ii < pv->comb_check_nthreads; ii++)
+    for (int ii = 0; ii < pv->block_score_count; ii++)
     {
         if (pv->block_score[ii] >= (pv->block_threshold / 2))
         {
@@ -1231,6 +1401,16 @@ static int comb_segmenter(hb_filter_private_t *pv)
      * our threads, fire them off and wait for their completion.
      */
     taskset_cycle(&pv->comb_detect_filter_taskset);
+
+#if defined(__aarch64__)
+    if (pv->fused_check)
+    {
+        reset_combing_results(pv);
+        taskset_cycle(&pv->mask_filter_taskset);
+        fused_check_boundaries(pv);
+        return check_combing_results(pv);
+    }
+#endif
 
     if (pv->mode & MODE_FILTER)
     {
@@ -1443,7 +1623,8 @@ static int comb_detect_init(hb_filter_object_t *filter,
         pv->comb_check_nthreads = pv->cpu_count;
     }
 
-    pv->block_score = calloc(pv->comb_check_nthreads, sizeof(int));
+    pv->block_score = calloc(FFMAX(pv->comb_check_nthreads, pv->cpu_count + 1), sizeof(int));
+    pv->block_score_count = pv->comb_check_nthreads;
 
     /*
      * Create comb check taskset.
@@ -1506,6 +1687,22 @@ static int comb_detect_init(hb_filter_object_t *filter,
             pv->fused_row_size = (pv->mask->plane[0].stride + 64 + 63) & ~63;
             pv->fused_rows = calloc((size_t)pv->cpu_count * 12, pv->fused_row_size);
             pv->fused_erode_dilate = pv->fused_rows != NULL;
+            if (pv->fused_erode_dilate)
+            {
+                const int mask_width = pv->mask_filtered->plane[0].width;
+                pv->fused_nbx = mask_width > pv->block_width ?
+                    (mask_width - 1) / pv->block_width : 0;
+                // Per-thread band sums, then top/bottom partial sums for
+                // each segment boundary.
+                pv->fused_check_buf = calloc((size_t)(pv->cpu_count +
+                                             2 * (pv->cpu_count + 1)) * pv->fused_nbx + 1,
+                                             sizeof(int));
+                pv->fused_check = pv->fused_check_buf != NULL;
+                if (pv->fused_check)
+                {
+                    pv->block_score_count = pv->cpu_count + 1;
+                }
+            }
         }
 #endif
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
@@ -1532,6 +1729,11 @@ static int comb_detect_init(hb_filter_object_t *filter,
             {
                 thread_args->fused_rows = pv->fused_rows +
                                           (size_t)ii * 12 * pv->fused_row_size;
+                if (pv->fused_check)
+                {
+                    thread_args->fused_acc = pv->fused_check_buf +
+                                             (size_t)ii * pv->fused_nbx;
+                }
             }
 
             for (int pp = 0; pp < 3; pp++)
@@ -1675,6 +1877,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
         }
     }
     free(pv->fused_rows);
+    free(pv->fused_check_buf);
 
     hb_buffer_list_close(&pv->out_list);
 
