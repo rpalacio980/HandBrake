@@ -967,6 +967,97 @@ static void mask_filter_work(void *thread_args_v)
 }
 #endif
 
+/*
+ * The mask filter, erode and dilate kernels compute each output pixel only
+ * from the 3x3 input neighbourhood, and all three produce 0 when that
+ * neighbourhood is all zero.  For a segment, the kernels write rows
+ * [start, stop) at columns [2, width - 1] and read rows [start - 1, stop]
+ * at columns [1, width].  If that whole input window is zero, the output
+ * is known to be all zero, so it is written with memset instead of running
+ * the kernel.  After the first filter pass, the mask is usually empty on
+ * progressive content.
+ */
+static int mask_window_is_zero(const hb_buffer_t *src, int first, int last, int width)
+{
+    const int stride = src->plane[0].stride;
+    for (int yy = first; yy <= last; yy++)
+    {
+        const uint8_t *row = &src->plane[0].data[yy * stride + 1];
+        int xx = 0;
+#if defined (__aarch64__)
+        uint8x16_t acc = vdupq_n_u8(0);
+        for (; xx + 16 <= width; xx += 16)
+        {
+            acc = vorrq_u8(acc, vld1q_u8(&row[xx]));
+        }
+        if (vmaxvq_u8(acc))
+        {
+            return 0;
+        }
+#endif
+        uint8_t bits = 0;
+        for (; xx < width; xx++)
+        {
+            bits |= row[xx];
+        }
+        if (bits)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void mask_pass_or_clear(comb_detect_thread_arg_t *thread_args,
+                               const hb_buffer_t *src, hb_buffer_t *dst,
+                               thread_func_t *kernel)
+{
+    const int width  = src->plane[0].width;
+    const int height = src->plane[0].height;
+    const int stride = dst->plane[0].stride;
+
+    const int segment_start = thread_args->segment_start[0];
+    const int segment_stop  = segment_start + thread_args->segment_height[0];
+
+    const int start = segment_start == 0 ? 1 : segment_start;
+    const int stop  = segment_stop == height ? height - 1 : segment_stop;
+
+    if (start >= stop || width < 3 ||
+        !mask_window_is_zero(src, start - 1, stop, width))
+    {
+        kernel(thread_args);
+        return;
+    }
+
+    for (int yy = start; yy < stop; yy++)
+    {
+        memset(&dst->plane[0].data[yy * stride + 2], 0, width - 2);
+    }
+}
+
+static void mask_filter_skip_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+    mask_pass_or_clear(thread_args, pv->mask,
+                       pv->filter_mode == FILTER_CLASSIC ? pv->mask_filtered : pv->mask_temp,
+                       mask_filter_work);
+}
+
+static void mask_erode_skip_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+    mask_pass_or_clear(thread_args, pv->mask_temp, pv->mask_filtered, mask_erode_work);
+}
+
+static void mask_dilate_skip_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+    mask_pass_or_clear(thread_args, pv->mask_filtered, pv->mask_temp, mask_dilate_work);
+}
+
 static void comb_detect_check_work(void *thread_args_v)
 {
     comb_detect_thread_arg_t *thread_args = thread_args_v;
@@ -1319,7 +1410,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
     if (pv->mode & MODE_FILTER)
     {
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
-                         sizeof(comb_detect_thread_arg_t), mask_filter_work) == 0)
+                         sizeof(comb_detect_thread_arg_t), mask_filter_skip_work) == 0)
         {
             hb_error( "mask filter could not initialize taskset" );
             return -1;
@@ -1363,7 +1454,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
             if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_erode_work) == 0)
+                             sizeof(comb_detect_thread_arg_t), mask_erode_skip_work) == 0)
             {
                 hb_error("mask erode could not initialize taskset");
                 return -1;
@@ -1405,7 +1496,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
             }
 
             if (taskset_init(&pv->mask_dilate_taskset, "mask_dilate_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_dilate_work) == 0)
+                             sizeof(comb_detect_thread_arg_t), mask_dilate_skip_work) == 0)
             {
                 hb_error("mask dilate could not initialize taskset");
                 return -1;
