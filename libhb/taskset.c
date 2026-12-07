@@ -112,13 +112,17 @@ taskset_cycle( taskset_t *ts )
 
     /*
      * Signal all threads that their work is available.
+     * The flag is published under the lock, but the signal is sent after
+     * unlocking so the woken worker does not immediately block again on
+     * the lock still held by this thread. A worker that is not yet waiting
+     * sees begin == 1 under the lock, so no wakeup can be lost.
      */
     for (i = 0; i < ts->thread_count; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
-        hb_cond_signal( thread->begin_cond );
         hb_unlock( thread->lock );
+        hb_cond_signal( thread->begin_cond );
     }
 
     /*
@@ -168,8 +172,11 @@ taskset_thread_complete( taskset_thread_t *thread )
 {
     hb_lock( thread->lock );
     thread->complete = 1;
-    hb_cond_signal( thread->complete_cond );
     hb_unlock( thread->lock );
+    // Signal after unlocking so the waiting caller does not immediately
+    // block again on thread->lock. The condition outlives this call:
+    // taskset_fini joins this thread before closing it.
+    hb_cond_signal( thread->complete_cond );
 }
 
 static void
