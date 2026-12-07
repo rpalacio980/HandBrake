@@ -179,6 +179,10 @@ taskset_thread_f( void *thread_args_v )
     int segment = thread_args->segment;
     taskset_thread_t *thread = taskset_thread( thread_args->taskset, segment );
 
+    // Every taskset cycle waits for its slowest segment, so keep these
+    // workers from being preempted by encoder/decoder threads.
+    hb_thread_boost_current();
+
     while (1)
     {
         /*

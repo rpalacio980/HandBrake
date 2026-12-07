@@ -2508,6 +2508,9 @@ static void filter_loop( void * _f )
     hb_filter_object_t * f = _f;
     hb_buffer_t      * buf_in, * buf_out = NULL;
 
+    // Filters are serial pipeline stages between decoder and encoder.
+    hb_thread_boost_current();
+
     while( !*f->done && f->status != HB_FILTER_DONE )
     {
         buf_in = hb_fifo_get_wait( f->fifo_in );

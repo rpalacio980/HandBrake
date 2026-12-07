@@ -1038,6 +1038,13 @@ hb_thread_t * hb_thread_init( const char * name, void (* function)(void *),
     return t;
 }
 
+void hb_thread_boost_current(void)
+{
+#ifdef SYS_MINGW
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+}
+
 /************************************************************************
  * hb_thread_close()
  ************************************************************************

@@ -194,6 +194,9 @@ void          hb_thread_close( hb_thread_t ** );
 int           hb_thread_has_exited( hb_thread_t * );
 
 void          hb_yield(void);
+// Raises the calling thread's scheduling priority slightly where supported
+// (Windows), for latency-critical pipeline stages.
+void          hb_thread_boost_current(void);
 
 /************************************************************************
  * Mutexes
