@@ -27,6 +27,17 @@ struct hb_avfilter_graph_s
     AVFrame          * frame;
     AVRational         out_time_base;
 
+    // Repeated-frame reuse for graphs made only of stateless filters.
+    // A frame that references exactly the same image buffers and
+    // properties as the previous input (e.g. a CFR duplicate from vfr)
+    // yields the same filtered image, so the previous output is reused
+    // with the new timestamps instead of running the graph again.
+    int                reuse_ok;
+    AVFrame          * last_in;
+    AVFrame          * last_out;
+    int                last_out_count;
+    AVFrame          * pending;
+
     int                in_samplerate;
     int                out_samplerate;
     AVChannelLayout    in_ch_layout;
@@ -190,6 +201,48 @@ hb_avfilter_graph_init(hb_value_t * settings, hb_filter_init_t * init)
     }
 
     graph->out_time_base = graph->output->inputs[0]->time_base;
+
+    if (par == NULL &&
+        av_cmp_q(graph->input->outputs[0]->time_base, graph->out_time_base) == 0)
+    {
+        // Only filters whose output depends solely on the current frame's
+        // image and properties.  HandBrake configures crop/scale with
+        // constant (init-evaluated) geometry.
+        static const char * const stateless[] =
+        {
+            "buffer", "buffersink", "scale", "crop", "format", NULL
+        };
+        graph->reuse_ok = 1;
+        for (unsigned ii = 0; ii < graph->avgraph->nb_filters; ii++)
+        {
+            const char *name = graph->avgraph->filters[ii]->filter->name;
+            int found = 0;
+            for (int jj = 0; stateless[jj] != NULL; jj++)
+            {
+                if (!strcmp(name, stateless[jj]))
+                {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                graph->reuse_ok = 0;
+                break;
+            }
+        }
+        if (graph->reuse_ok)
+        {
+            graph->last_in  = av_frame_alloc();
+            graph->last_out = av_frame_alloc();
+            if (graph->last_in == NULL || graph->last_out == NULL)
+            {
+                av_frame_free(&graph->last_in);
+                av_frame_free(&graph->last_out);
+                graph->reuse_ok = 0;
+            }
+        }
+    }
 
     if (par)
     {
@@ -369,6 +422,9 @@ void hb_avfilter_graph_close(hb_avfilter_graph_t ** _g)
     av_channel_layout_uninit(&graph->in_ch_layout);
     av_channel_layout_uninit(&graph->out_ch_layout);
     av_frame_free(&graph->frame);
+    av_frame_free(&graph->last_in);
+    av_frame_free(&graph->last_out);
+    av_frame_free(&graph->pending);
     free(graph);
     *_g = NULL;
 }
@@ -398,6 +454,93 @@ int hb_avfilter_get_frame(hb_avfilter_graph_t * graph, AVFrame * frame)
     return av_buffersink_get_frame(graph->output, frame);
 }
 
+static int same_buffer_ref(const AVBufferRef *a, const AVBufferRef *b)
+{
+    if (a == NULL || b == NULL)
+    {
+        return a == b;
+    }
+    return a->buffer == b->buffer && a->data == b->data && a->size == b->size;
+}
+
+static int same_metadata(const AVDictionary *a, const AVDictionary *b)
+{
+    if (av_dict_count(a) != av_dict_count(b))
+    {
+        return 0;
+    }
+    const AVDictionaryEntry *ea = NULL;
+    const AVDictionaryEntry *eb = NULL;
+    while ((ea = av_dict_iterate(a, ea)) != NULL)
+    {
+        eb = av_dict_iterate(b, eb);
+        if (eb == NULL || strcmp(ea->key, eb->key) || strcmp(ea->value, eb->value))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// True if 'a' references the very same image buffers as 'b' with identical
+// properties, ignoring pts and duration.  'b' is held referenced, so its
+// buffers cannot have been recycled for 'a'.
+static int same_frame_content(const AVFrame *a, const AVFrame *b)
+{
+    if (a->width  != b->width  || a->height != b->height ||
+        a->format != b->format || a->buf[0] == NULL ||
+        a->hw_frames_ctx != NULL || b->hw_frames_ctx != NULL ||
+        a->extended_data != a->data || b->extended_data != b->data ||
+        a->nb_extended_buf != 0 || b->nb_extended_buf != 0 ||
+        a->private_ref != NULL || b->private_ref != NULL)
+    {
+        return 0;
+    }
+    for (int ii = 0; ii < AV_NUM_DATA_POINTERS; ii++)
+    {
+        if (a->data[ii] != b->data[ii] || a->linesize[ii] != b->linesize[ii] ||
+            !same_buffer_ref(a->buf[ii], b->buf[ii]))
+        {
+            return 0;
+        }
+    }
+    if (a->flags                   != b->flags                   ||
+        a->pict_type               != b->pict_type               ||
+        a->repeat_pict             != b->repeat_pict             ||
+        a->quality                 != b->quality                 ||
+        a->pkt_dts                 != b->pkt_dts                 ||
+        a->best_effort_timestamp   != b->best_effort_timestamp   ||
+        a->decode_error_flags      != b->decode_error_flags      ||
+        a->color_range             != b->color_range             ||
+        a->color_primaries         != b->color_primaries         ||
+        a->color_trc               != b->color_trc               ||
+        a->colorspace              != b->colorspace              ||
+        a->chroma_location         != b->chroma_location         ||
+        a->crop_top                != b->crop_top                ||
+        a->crop_bottom             != b->crop_bottom             ||
+        a->crop_left               != b->crop_left               ||
+        a->crop_right              != b->crop_right              ||
+        a->opaque                  != b->opaque                  ||
+        av_cmp_q(a->sample_aspect_ratio, b->sample_aspect_ratio) ||
+        av_cmp_q(a->time_base, b->time_base)                     ||
+        !same_buffer_ref(a->opaque_ref, b->opaque_ref)           ||
+        !same_metadata(a->metadata, b->metadata)                 ||
+        a->nb_side_data != b->nb_side_data)
+    {
+        return 0;
+    }
+    for (int ii = 0; ii < a->nb_side_data; ii++)
+    {
+        if (a->side_data[ii]->type != b->side_data[ii]->type ||
+            !same_buffer_ref(a->side_data[ii]->buf, b->side_data[ii]->buf) ||
+            !same_metadata(a->side_data[ii]->metadata, b->side_data[ii]->metadata))
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 int hb_avfilter_add_buf(hb_avfilter_graph_t * graph, hb_buffer_t ** buf_in)
 {
     int ret;
@@ -405,11 +548,47 @@ int hb_avfilter_add_buf(hb_avfilter_graph_t * graph, hb_buffer_t ** buf_in)
     if (buf_in != NULL && *buf_in != NULL)
     {
         hb_video_buffer_to_avframe(graph->frame, buf_in);
+
+        if (graph->reuse_ok)
+        {
+            AVFrame *frame = graph->frame;
+            if (graph->pending == NULL && graph->last_out_count == 1 &&
+                graph->last_out->pts      == graph->last_in->pts &&
+                graph->last_out->duration == graph->last_in->duration &&
+                same_frame_content(frame, graph->last_in))
+            {
+                AVFrame *out = av_frame_clone(graph->last_out);
+                if (out != NULL)
+                {
+                    out->pts      = frame->pts;
+                    out->duration = frame->duration;
+                    graph->pending = out;
+                    av_frame_unref(frame);
+                    return 0;
+                }
+            }
+
+            av_frame_unref(graph->last_in);
+            av_frame_unref(graph->last_out);
+            graph->last_out_count = 0;
+            if (av_frame_ref(graph->last_in, frame) < 0)
+            {
+                // Can't track this input; never match against it
+                graph->last_out_count = 2;
+            }
+        }
+
         ret = av_buffersrc_add_frame(graph->input, graph->frame);
         av_frame_unref(graph->frame);
     }
     else
     {
+        if (graph->reuse_ok)
+        {
+            av_frame_unref(graph->last_in);
+            av_frame_unref(graph->last_out);
+            graph->last_out_count = 2;
+        }
         ret = av_buffersrc_add_frame(graph->input, NULL);
     }
 
@@ -418,9 +597,28 @@ int hb_avfilter_add_buf(hb_avfilter_graph_t * graph, hb_buffer_t ** buf_in)
 
 hb_buffer_t * hb_avfilter_get_buf(hb_avfilter_graph_t * graph)
 {
+    if (graph->pending != NULL)
+    {
+        hb_buffer_t *buf = hb_avframe_to_video_buffer(graph->pending, graph->out_time_base);
+        av_frame_free(&graph->pending);
+        return buf;
+    }
+
     int result = av_buffersink_get_frame(graph->output, graph->frame);
     if (result >= 0)
     {
+        if (graph->reuse_ok)
+        {
+            // Remember the output only if it is the single frame
+            // produced for the last input
+            graph->last_out_count++;
+            av_frame_unref(graph->last_out);
+            if (graph->last_out_count != 1 ||
+                av_frame_ref(graph->last_out, graph->frame) < 0)
+            {
+                graph->last_out_count = 2;
+            }
+        }
         hb_buffer_t *buf = hb_avframe_to_video_buffer(graph->frame, graph->out_time_base);
         av_frame_unref(graph->frame);
         return buf;
