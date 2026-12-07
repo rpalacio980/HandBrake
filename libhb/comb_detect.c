@@ -599,8 +599,18 @@ static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
 // read from a row, including the border/padding byte at row[width]) are zero.
 static inline int mask_row_is_zero(const uint8_t *row, const int width)
 {
-    uint8x16_t acc = vdupq_n_u8(0);
+    // Four independent accumulators so the OR chain is not latency bound.
+    uint8x16_t acc0 = vdupq_n_u8(0), acc1 = acc0, acc2 = acc0, acc3 = acc0;
     int x = 1;
+    for (; x + 64 <= width + 1; x += 64)
+    {
+        const uint8x16x4_t v = vld1q_u8_x4(&row[x]);
+        acc0 = vorrq_u8(acc0, v.val[0]);
+        acc1 = vorrq_u8(acc1, v.val[1]);
+        acc2 = vorrq_u8(acc2, v.val[2]);
+        acc3 = vorrq_u8(acc3, v.val[3]);
+    }
+    uint8x16_t acc = vorrq_u8(vorrq_u8(acc0, acc1), vorrq_u8(acc2, acc3));
     for (; x + 16 <= width + 1; x += 16)
     {
         acc = vorrq_u8(acc, vld1q_u8(&row[x]));
