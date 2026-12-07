@@ -112,13 +112,15 @@ taskset_cycle( taskset_t *ts )
 
     /*
      * Signal all threads that their work is available.
+     * Signal after unlocking so the woken thread does not immediately
+     * block again on the mutex still held by this thread.
      */
     for (i = 0; i < ts->thread_count; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
-        hb_cond_signal( thread->begin_cond );
         hb_unlock( thread->lock );
+        hb_cond_signal( thread->begin_cond );
     }
 
     /*
@@ -168,8 +170,10 @@ taskset_thread_complete( taskset_thread_t *thread )
 {
     hb_lock( thread->lock );
     thread->complete = 1;
-    hb_cond_signal( thread->complete_cond );
     hb_unlock( thread->lock );
+    // The condition outlives this signal: taskset_fini() joins this
+    // thread before closing it, and waiters re-check 'complete'.
+    hb_cond_signal( thread->complete_cond );
 }
 
 static void
