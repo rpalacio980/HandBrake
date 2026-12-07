@@ -35,6 +35,53 @@ struct hb_avfilter_graph_s
     hb_job_t         * job;
 };
 
+// Max slice threads for graphs made only of cheap geometry filters.
+#define HB_AVFILTER_LIGHT_THREADS 4
+
+// True when every filter in the settings array is a cheap, per-row
+// geometry/format filter whose output does not depend on slice count.
+static int graph_is_light(hb_value_t *settings)
+{
+    static const char * const light[] =
+    {
+        "scale", "zscale", "crop", "pad", "transpose", "hflip", "vflip", "format", NULL
+    };
+
+    if (settings == NULL || hb_value_type(settings) != HB_VALUE_TYPE_ARRAY ||
+        hb_value_array_len(settings) == 0)
+    {
+        return 0;
+    }
+    for (size_t ii = 0; ii < hb_value_array_len(settings); ii++)
+    {
+        hb_value_t *filter = hb_value_array_get(settings, ii);
+        if (hb_value_type(filter) != HB_VALUE_TYPE_DICT)
+        {
+            return 0;
+        }
+        for (hb_dict_iter_t iter = hb_dict_iter_init(filter);
+             iter != HB_DICT_ITER_DONE;
+             iter = hb_dict_iter_next(filter, iter))
+        {
+            const char *name = hb_dict_iter_key(iter);
+            int found = 0;
+            for (int jj = 0; light[jj] != NULL; jj++)
+            {
+                if (name != NULL && !strcmp(name, light[jj]))
+                {
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found)
+            {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 hb_avfilter_graph_t *
 hb_avfilter_graph_init(hb_value_t * settings, hb_filter_init_t * init)
 {
@@ -63,6 +110,15 @@ hb_avfilter_graph_init(hb_value_t * settings, hb_filter_init_t * init)
     {
         hb_error("hb_avfilter_graph_init: avfilter_graph_alloc failed");
         goto fail;
+    }
+
+    // The default (auto) uses one slice thread per CPU.  Cheap software
+    // crop/scale work then pays a wake/join of every worker per frame plus
+    // the horizontal scaling of overlapping rows at each slice boundary.
+    if (init->hw_pix_fmt == AV_PIX_FMT_NONE && graph_is_light(settings))
+    {
+        graph->avgraph->nb_threads = FFMIN(HB_AVFILTER_LIGHT_THREADS,
+                                           FFMAX(1, hb_get_cpu_count()));
     }
 
 #if HB_DEBUG_GRAPH
