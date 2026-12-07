@@ -61,9 +61,21 @@ taskset_init( taskset_t *ts, const char *descr, int thread_count, size_t arg_siz
         if ( thread->complete_cond == NULL )
             goto fail;
     }
+
+    ts->done_lock = hb_lock_init();
+    if (ts->done_lock == NULL)
+        goto fail;
+    ts->done_cond = hb_cond_init();
+    if (ts->done_cond == NULL)
+        goto fail;
+
     return (1);
 
 fail:
+    if (ts->done_cond)
+        hb_cond_close(&ts->done_cond);
+    if (ts->done_lock)
+        hb_lock_close(&ts->done_lock);
     switch (init_step)
     {
         default:
@@ -113,6 +125,7 @@ taskset_cycle( taskset_t *ts )
     /*
      * Signal all threads that their work is available.
      */
+    __atomic_store_n(&ts->remaining, ts->thread_count, __ATOMIC_RELAXED);
     for (i = 0; i < ts->thread_count; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
@@ -126,16 +139,13 @@ taskset_cycle( taskset_t *ts )
      * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)
      * may unblock prematurely.
      */
-    for ( i = 0; i < ts->thread_count; i++ )
+    hb_lock(ts->done_lock);
+    while (!ts->done)
     {
-        taskset_thread_t *thread = taskset_thread( ts, i );
-        hb_lock( thread->lock );
-        while (!thread->complete) {
-            hb_cond_wait( thread->complete_cond, thread->lock);
-        }
-        thread->complete = 0;
-        hb_unlock( thread->lock );
+        hb_cond_wait(ts->done_cond, ts->done_lock);
     }
+    ts->done = 0;
+    hb_unlock(ts->done_lock);
 }
 
 /*
@@ -172,6 +182,23 @@ taskset_thread_complete( taskset_thread_t *thread )
     hb_unlock( thread->lock );
 }
 
+/*
+ * A worker finished its segment for the current cycle.  The acq_rel
+ * decrement orders every worker's results before the final one, which
+ * publishes them to the waiting caller through done_lock.
+ */
+static void
+taskset_cycle_complete( taskset_t *ts )
+{
+    if (__atomic_sub_fetch(&ts->remaining, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        hb_lock(ts->done_lock);
+        ts->done = 1;
+        hb_cond_signal(ts->done_cond);
+        hb_unlock(ts->done_lock);
+    }
+}
+
 static void
 taskset_thread_f( void *thread_args_v )
 {
@@ -196,7 +223,7 @@ taskset_thread_f( void *thread_args_v )
 
         thread_args->taskset->work_func( thread_args_v );
 
-        taskset_thread_complete( thread );
+        taskset_cycle_complete( thread_args->taskset );
     }
 
     /*
@@ -251,6 +278,9 @@ taskset_fini( taskset_t *ts )
         hb_cond_close( &thread->begin_cond );
         hb_cond_close( &thread->complete_cond );
     }
+
+    hb_lock_close(&ts->done_lock);
+    hb_cond_close(&ts->done_cond);
 
     free( ts->task_threads );
 
