@@ -100,8 +100,13 @@ void
 taskset_cycle( taskset_t *ts )
 {
     int i;
+    /*
+     * Segment 0 is always run inline by the calling thread, which would
+     * otherwise just sleep until the workers finish. Only segments
+     * 1..thread_count-1 get dedicated worker threads.
+     */
     if ( !ts->task_thread_started ) {
-        for ( i = 0; i < ts->thread_count; i++ ) {
+        for ( i = 1; i < ts->thread_count; i++ ) {
             taskset_thread_t *thread = taskset_thread( ts, i );
             thread->thread = hb_thread_init( ts->task_descr, taskset_thread_f,
                                            taskset_thread_args( ts, i ),
@@ -111,9 +116,9 @@ taskset_cycle( taskset_t *ts )
     }
 
     /*
-     * Signal all threads that their work is available.
+     * Signal all worker threads that their work is available.
      */
-    for (i = 0; i < ts->thread_count; i++) {
+    for (i = 1; i < ts->thread_count; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
@@ -121,12 +126,17 @@ taskset_cycle( taskset_t *ts )
         hb_unlock( thread->lock );
     }
 
+    if ( ts->thread_count > 0 )
+    {
+        ts->work_func( taskset_thread_args( ts, 0 ) );
+    }
+
     /*
      * Wait until all threads have completed.  Note that we must
      * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)
      * may unblock prematurely.
      */
-    for ( i = 0; i < ts->thread_count; i++ )
+    for ( i = 1; i < ts->thread_count; i++ )
     {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
@@ -219,7 +229,7 @@ taskset_fini( taskset_t *ts )
         /*
          * Tell each thread to stop, and then cleanup.
          */
-        for ( i = 0; i < ts->thread_count; i++ )
+        for ( i = 1; i < ts->thread_count; i++ )
         {
             taskset_thread_t *thread = taskset_thread( ts, i );
             hb_lock( thread->lock );
@@ -234,7 +244,7 @@ taskset_fini( taskset_t *ts )
         /*
          * Clean up thread memory.
          */
-        for( i = 0; i < ts->thread_count; i++ )
+        for( i = 1; i < ts->thread_count; i++ )
         {
             taskset_thread_t *thread = taskset_thread( ts, i );
             hb_thread_close( &thread->thread );
