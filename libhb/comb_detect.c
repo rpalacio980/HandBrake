@@ -28,6 +28,9 @@ Original "Faster" settings:
 #define FILTER_CLASSIC 1
 #define FILTER_ERODE_DILATE 2
 
+// Maximum worker count for the comb check pass
+#define COMB_CHECK_MAX_THREADS 4
+
 #include "handbrake/handbrake.h"
 #include "handbrake/taskset.h"
 
@@ -92,6 +95,8 @@ struct hb_filter_private_s
 
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
+    comb_detect_thread_arg_t *check_segments;      // Comb check segments
+    int                check_workers;
     taskset_t          mask_filter_taskset; // Threads for comb detect mask filter
     taskset_t          mask_erode_taskset;  // Threads for comb detect mask erode
     taskset_t          mask_dilate_taskset; // Threads for comb detect mask dilate
@@ -969,20 +974,28 @@ static void mask_filter_work(void *thread_args_v)
 
 static void comb_detect_check_work(void *thread_args_v)
 {
-    comb_detect_thread_arg_t *thread_args = thread_args_v;
-    hb_filter_private_t *pv = thread_args->pv;
+    comb_detect_thread_arg_t *worker_args = thread_args_v;
+    hb_filter_private_t *pv = worker_args->pv;
 
-    int segment = thread_args->arg.segment;
-    int segment_start = thread_args->segment_start[0];
-    int segment_stop = segment_start + thread_args->segment_height[0];
+    // Each worker scans every check_workers-th check segment. Segment
+    // boundaries and block_score indices are the same as with one thread
+    // per segment.
+    for (int segment = worker_args->arg.segment;
+         segment < pv->comb_check_nthreads;
+         segment += pv->check_workers)
+    {
+        const comb_detect_thread_arg_t *thread_args = &pv->check_segments[segment];
+        int segment_start = thread_args->segment_start[0];
+        int segment_stop = segment_start + thread_args->segment_height[0];
 
-    if (pv->mode & MODE_FILTER)
-    {
-        check_filtered_combing_mask(pv, segment, segment_start, segment_stop);
-    }
-    else
-    {
-        check_combing_mask(pv, segment, segment_start, segment_stop);
+        if (pv->mode & MODE_FILTER)
+        {
+            check_filtered_combing_mask(pv, segment, segment_start, segment_stop);
+        }
+        else
+        {
+            check_combing_mask(pv, segment, segment_start, segment_stop);
+        }
     }
 }
 
@@ -1264,15 +1277,37 @@ static int comb_detect_init(hb_filter_object_t *filter,
     }
 
     pv->block_score = calloc(pv->comb_check_nthreads, sizeof(int));
+    pv->check_segments = calloc(pv->comb_check_nthreads, sizeof(comb_detect_thread_arg_t));
+    if ((pv->block_score == NULL || pv->check_segments == NULL) &&
+        pv->comb_check_nthreads > 0)
+    {
+        hb_error("comb_detect check could not allocate segments");
+        return -1;
+    }
+
+    // The check work per segment is tiny, so a few workers each scan several
+    // of the original segments instead of waking one thread per segment.
+    pv->check_workers = pv->comb_check_nthreads < COMB_CHECK_MAX_THREADS ?
+                        pv->comb_check_nthreads : COMB_CHECK_MAX_THREADS;
 
     /*
      * Create comb check taskset.
      */
-    if (taskset_init(&pv->comb_detect_check_taskset, "comb_detect_check_segment", pv->comb_check_nthreads,
+    if (taskset_init(&pv->comb_detect_check_taskset, "comb_detect_check_segment", pv->check_workers,
                      sizeof(comb_detect_thread_arg_t), comb_detect_check_work) == 0)
     {
         hb_error("comb_detect check could not initialize taskset");
         return -1;
+    }
+
+    for (int ii = 0; ii < pv->check_workers; ii++)
+    {
+        comb_detect_thread_arg_t *thread_args;
+
+        thread_args = taskset_thread_args(&pv->comb_detect_check_taskset, ii);
+        thread_args->pv = pv;
+        thread_args->arg.segment = ii;
+        thread_args->arg.taskset = &pv->comb_detect_check_taskset;
     }
 
     comb_detect_prev_thread_args = NULL;
@@ -1280,7 +1315,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
     {
         comb_detect_thread_arg_t *thread_args;
 
-        thread_args = taskset_thread_args(&pv->comb_detect_check_taskset, ii);
+        thread_args = &pv->check_segments[ii];
         thread_args->pv = pv;
         thread_args->arg.segment = ii;
         thread_args->arg.taskset = &pv->comb_detect_check_taskset;
@@ -1494,6 +1529,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
 
     free(pv->gamma_lut);
     free(pv->block_score);
+    free(pv->check_segments);
     free(pv);
     filter->private_data = NULL;
 }
