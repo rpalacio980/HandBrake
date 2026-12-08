@@ -1074,6 +1074,120 @@ int hb_thread_has_exited( hb_thread_t * t )
     return exited;
 }
 
+#ifdef SYS_MINGW
+/************************************************************************
+ * Native Windows mutex and condition variable implementation
+ ************************************************************************
+ * winpthreads condition variables are built on kernel semaphores and
+ * internal locks, so every signal and wake costs several system calls.
+ * SRW locks and native condition variables stay in user mode when
+ * uncontended and wake waiters with a single keyed alert.
+ ***********************************************************************/
+struct hb_lock_s
+{
+    SRWLOCK srw;
+};
+
+hb_lock_t * hb_lock_init()
+{
+    hb_lock_t * l = calloc( 1, sizeof( hb_lock_t ) );
+
+    if (l == NULL)
+    {
+        return NULL;
+    }
+    InitializeSRWLock( &l->srw );
+    return l;
+}
+
+void hb_lock_close( hb_lock_t ** _l )
+{
+    hb_lock_t * l = *_l;
+
+    if (l == NULL)
+    {
+        return;
+    }
+    free( l );
+
+    *_l = NULL;
+}
+
+void hb_lock( hb_lock_t * l )
+{
+    AcquireSRWLockExclusive( &l->srw );
+}
+
+void hb_unlock( hb_lock_t * l )
+{
+    ReleaseSRWLockExclusive( &l->srw );
+}
+
+struct hb_cond_s
+{
+    CONDITION_VARIABLE cond;
+};
+
+hb_cond_t * hb_cond_init()
+{
+    hb_cond_t * c = calloc( 1, sizeof( hb_cond_t ) );
+
+    if( c == NULL )
+        return NULL;
+
+    InitializeConditionVariable( &c->cond );
+    return c;
+}
+
+void hb_cond_close( hb_cond_t ** _c )
+{
+    hb_cond_t * c = *_c;
+
+    if (c == NULL)
+    {
+        return;
+    }
+    free( c );
+
+    *_c = NULL;
+}
+
+void hb_cond_wait( hb_cond_t * c, hb_lock_t * lock )
+{
+    SleepConditionVariableSRW( &c->cond, &lock->srw, INFINITE, 0 );
+}
+
+void hb_clock_gettime( struct timespec *tp )
+{
+    struct timeval tv;
+
+    gettimeofday( &tv, NULL );
+    tp->tv_sec = tv.tv_sec;
+    tp->tv_nsec = tv.tv_usec * 1000;
+}
+
+void hb_yield(void)
+{
+    sched_yield();
+}
+
+void hb_cond_timedwait( hb_cond_t * c, hb_lock_t * lock, int msec )
+{
+    SleepConditionVariableSRW( &c->cond, &lock->srw,
+                               msec > 0 ? (DWORD)msec : 0, 0 );
+}
+
+void hb_cond_signal( hb_cond_t * c )
+{
+    WakeConditionVariable( &c->cond );
+}
+
+void hb_cond_broadcast( hb_cond_t * c )
+{
+    WakeAllConditionVariable( &c->cond );
+}
+
+#else
 /************************************************************************
  * Portable mutex implementation
  ***********************************************************************/
@@ -1212,6 +1326,7 @@ void hb_cond_broadcast( hb_cond_t * c )
 {
     pthread_cond_broadcast( &c->cond );
 }
+#endif
 
 /************************************************************************
  * Network
