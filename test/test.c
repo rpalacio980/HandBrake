@@ -537,9 +537,52 @@ int RunQueue(hb_handle_t *h, const char *queue_import_name)
     return 0;
 }
 
+#if defined( __MINGW32__ )
+/*
+ * Explicitly tag the process as HighQoS. Without this, Windows infers the
+ * QoS level from window focus/visibility (or treats a windowless, launched
+ * process as background work), which on heterogeneous ARM64 systems may
+ * steer encoder threads toward efficient cores and lower clock speeds.
+ * Resolved dynamically because SetProcessInformation/ProcessPowerThrottling
+ * are unavailable before Windows 8 / Windows 10 1709.
+ */
+static void request_high_qos(void)
+{
+    typedef struct
+    {
+        ULONG Version;
+        ULONG ControlMask;
+        ULONG StateMask;
+    } power_throttling_state_t;
+    typedef BOOL (WINAPI *set_process_information_t)(HANDLE, int, LPVOID, DWORD);
+
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32 == NULL)
+    {
+        return;
+    }
+    set_process_information_t set_process_information =
+        (set_process_information_t)(void *)GetProcAddress(kernel32, "SetProcessInformation");
+    if (set_process_information == NULL)
+    {
+        return;
+    }
+
+    // Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    // ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED, StateMask = 0
+    power_throttling_state_t state = { 1, 0x1, 0 };
+    // 4 = ProcessPowerThrottling
+    set_process_information(GetCurrentProcess(), 4, &state, sizeof(state));
+}
+#endif
+
 int main( int argc, char ** argv )
 {
     hb_handle_t * h;
+
+#if defined( __MINGW32__ )
+    request_high_qos();
+#endif
 
     hb_global_init();
     hb_presets_builtin_update();
