@@ -28,6 +28,11 @@ Original "Faster" settings:
 #define FILTER_CLASSIC 1
 #define FILTER_ERODE_DILATE 2
 
+#define PASS_DETECT 0
+#define PASS_FILTER 1
+#define PASS_ERODE  2
+#define PASS_DILATE 3
+
 #include "handbrake/handbrake.h"
 #include "handbrake/taskset.h"
 
@@ -90,11 +95,11 @@ struct hb_filter_private_s
     int                cpu_count;
     int                segment_height[3];
 
-    taskset_t          comb_detect_filter_taskset; // Threads for comb detection
+    // Threads for comb detection and the mask filter/erode/dilate passes,
+    // which all share the same row segmentation. pass selects the work.
+    taskset_t          comb_detect_filter_taskset;
+    int                pass;
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
-    taskset_t          mask_filter_taskset; // Threads for comb detect mask filter
-    taskset_t          mask_erode_taskset;  // Threads for comb detect mask erode
-    taskset_t          mask_dilate_taskset; // Threads for comb detect mask dilate
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -995,6 +1000,21 @@ static void comb_detect_filter_work(void *thread_args_v)
     const int segment_start = thread_args->segment_start[0];
     const int segment_stop = segment_start + thread_args->segment_height[0];
 
+    switch (pv->pass)
+    {
+        case PASS_FILTER:
+            mask_filter_work(thread_args_v);
+            return;
+        case PASS_ERODE:
+            mask_erode_work(thread_args_v);
+            return;
+        case PASS_DILATE:
+            mask_dilate_work(thread_args_v);
+            return;
+        default:
+            break;
+    }
+
     if (pv->mode & MODE_GAMMA)
     {
         pv->detect_gamma_combed_segment(pv, segment_start, segment_stop);
@@ -1055,16 +1075,21 @@ static int comb_segmenter(hb_filter_private_t *pv)
      * Now that all data for comb detection is ready for
      * our threads, fire them off and wait for their completion.
      */
+    pv->pass = PASS_DETECT;
     taskset_cycle(&pv->comb_detect_filter_taskset);
 
     if (pv->mode & MODE_FILTER)
     {
-        taskset_cycle(&pv->mask_filter_taskset);
+        pv->pass = PASS_FILTER;
+        taskset_cycle(&pv->comb_detect_filter_taskset);
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
-            taskset_cycle(&pv->mask_erode_taskset);
-            taskset_cycle(&pv->mask_dilate_taskset);
-            taskset_cycle(&pv->mask_erode_taskset);
+            pv->pass = PASS_ERODE;
+            taskset_cycle(&pv->comb_detect_filter_taskset);
+            pv->pass = PASS_DILATE;
+            taskset_cycle(&pv->comb_detect_filter_taskset);
+            pv->pass = PASS_ERODE;
+            taskset_cycle(&pv->comb_detect_filter_taskset);
         }
     }
     reset_combing_results(pv);
@@ -1316,138 +1341,6 @@ static int comb_detect_init(hb_filter_object_t *filter,
         comb_detect_prev_thread_args = thread_args;
     }
 
-    if (pv->mode & MODE_FILTER)
-    {
-        if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
-                         sizeof(comb_detect_thread_arg_t), mask_filter_work) == 0)
-        {
-            hb_error( "mask filter could not initialize taskset" );
-            return -1;
-        }
-
-        comb_detect_prev_thread_args = NULL;
-        for (int ii = 0; ii < pv->cpu_count; ii++)
-        {
-            comb_detect_thread_arg_t *thread_args;
-
-            thread_args = taskset_thread_args(&pv->mask_filter_taskset, ii);
-            thread_args->pv = pv;
-            thread_args->arg.segment = ii;
-            thread_args->arg.taskset = &pv->mask_filter_taskset;
-
-            for (int pp = 0; pp < 3; pp++)
-            {
-                if (comb_detect_prev_thread_args != NULL)
-                {
-                    thread_args->segment_start[pp] =
-                        comb_detect_prev_thread_args->segment_start[pp] +
-                        comb_detect_prev_thread_args->segment_height[pp];
-                }
-
-                if (ii == pv->cpu_count - 1)
-                {
-                    /*
-                     * Final segment
-                     */
-                    thread_args->segment_height[pp] =
-                        hb_image_height(init->pix_fmt, init->geometry.height, pp) -
-                        thread_args->segment_start[pp];
-                } else {
-                    thread_args->segment_height[pp] = pv->segment_height[pp];
-                }
-            }
-
-            comb_detect_prev_thread_args = thread_args;
-        }
-
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
-        {
-            if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_erode_work) == 0)
-            {
-                hb_error("mask erode could not initialize taskset");
-                return -1;
-            }
-
-            comb_detect_prev_thread_args = NULL;
-            for (int ii = 0; ii < pv->cpu_count; ii++)
-            {
-                comb_detect_thread_arg_t *thread_args;
-
-                thread_args = taskset_thread_args( &pv->mask_erode_taskset, ii );
-                thread_args->pv = pv;
-                thread_args->arg.segment = ii;
-                thread_args->arg.taskset = &pv->mask_erode_taskset;
-
-                for (int pp = 0; pp < 3; pp++)
-                {
-                    if (comb_detect_prev_thread_args != NULL)
-                    {
-                        thread_args->segment_start[pp] =
-                            comb_detect_prev_thread_args->segment_start[pp] +
-                            comb_detect_prev_thread_args->segment_height[pp];
-                    }
-
-                    if (ii == pv->cpu_count - 1)
-                    {
-                        /*
-                         * Final segment
-                         */
-                        thread_args->segment_height[pp] =
-                            hb_image_height(init->pix_fmt, init->geometry.height, pp) -
-                            thread_args->segment_start[pp];
-                    } else {
-                        thread_args->segment_height[pp] = pv->segment_height[pp];
-                    }
-                }
-
-                comb_detect_prev_thread_args = thread_args;
-            }
-
-            if (taskset_init(&pv->mask_dilate_taskset, "mask_dilate_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_dilate_work) == 0)
-            {
-                hb_error("mask dilate could not initialize taskset");
-                return -1;
-            }
-
-            comb_detect_prev_thread_args = NULL;
-            for (int ii = 0; ii < pv->cpu_count; ii++)
-            {
-                comb_detect_thread_arg_t *thread_args;
-
-                thread_args = taskset_thread_args( &pv->mask_dilate_taskset, ii );
-                thread_args->pv = pv;
-                thread_args->arg.segment = ii;
-                thread_args->arg.taskset = &pv->mask_dilate_taskset;
-
-                for (int pp = 0; pp < 3; pp++)
-                {
-                    if (comb_detect_prev_thread_args != NULL)
-                    {
-                        thread_args->segment_start[pp] =
-                            comb_detect_prev_thread_args->segment_start[pp] +
-                            comb_detect_prev_thread_args->segment_height[pp];
-                    }
-
-                    if (ii == pv->cpu_count - 1)
-                    {
-                        /*
-                         * Final segment
-                         */
-                        thread_args->segment_height[pp] =
-                            hb_image_height(init->pix_fmt, init->geometry.height, pp) -
-                            thread_args->segment_start[pp];
-                    } else {
-                        thread_args->segment_height[pp] = pv->segment_height[pp];
-                    }
-                }
-
-                comb_detect_prev_thread_args = thread_args;
-            }
-        }
-    }
-
     return 0;
 }
 
@@ -1465,16 +1358,6 @@ static void comb_detect_close(hb_filter_object_t *filter)
 
     taskset_fini(&pv->comb_detect_filter_taskset);
     taskset_fini(&pv->comb_detect_check_taskset);
-
-    if (pv->mode & MODE_FILTER)
-    {
-        taskset_fini( &pv->mask_filter_taskset );
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
-        {
-            taskset_fini(&pv->mask_erode_taskset);
-            taskset_fini(&pv->mask_dilate_taskset);
-        }
-    }
 
     hb_buffer_list_close(&pv->out_list);
 
