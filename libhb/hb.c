@@ -86,8 +86,13 @@ int hb_avcodec_open(AVCodecContext *avctx, const AVCodec *codec,
         (codec->type == AVMEDIA_TYPE_VIDEO))
     {
 #if defined (__aarch64__) && defined(_WIN32)
+        // cpu_count + 1 helps decode-bound Snapdragon parts (<= 12 cores).
+        // On larger core counts half the cores already keep the decoder
+        // ahead, and extra frame threads only add in-flight frames.
+        const int cpu_count = hb_get_cpu_count();
         avctx->thread_count = (thread_count == HB_FFMPEG_THREADS_AUTO) ?
-                               hb_get_cpu_count() + 1 : thread_count;
+                               (cpu_count <= 12 ? cpu_count + 1 : cpu_count / 2 + 1) :
+                               thread_count;
 #else
         avctx->thread_count = (thread_count == HB_FFMPEG_THREADS_AUTO) ?
                                hb_get_cpu_count() / 2 + 1 : thread_count;
