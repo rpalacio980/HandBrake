@@ -41,6 +41,7 @@ typedef struct comb_detect_thread_arg_s
     hb_filter_private_t *pv;
     int segment_start[3];
     int segment_height[3];
+    int nonzero; // mask filter: segment output had any set pixel
 } comb_detect_thread_arg_t;
 
 struct hb_filter_private_s
@@ -837,6 +838,8 @@ static void mask_filter_work(void *thread_args_v)
     uint8_t *dst = (pv->filter_mode == FILTER_CLASSIC) ?
                      &pv->mask_filtered->plane[0].data[c * stride + 1] :
                      &pv->mask_temp->plane[0].data[c * stride + 1] ;
+    uint8x8_t any = vdup_n_u8(0);
+    int any_tail = 0;
     if (pv->filter_mode == FILTER_CLASSIC)
     {
         for (int yy = start; yy < stop; yy++)
@@ -849,11 +852,13 @@ static void mask_filter_work(void *thread_args_v)
                 uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
 
                 uint8x8_t h_count = vand_u8(vand_u8(cur_left, cur_vec), cur_right);
+                any = vorr_u8(any, h_count);
                 vst1_u8(&dst[xx], h_count);
             }
             for (; xx < width - 1; xx++)
             {
                 const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
+                any_tail |= h_count;
                 dst[xx] = h_count;
             }
 
@@ -882,6 +887,7 @@ static void mask_filter_work(void *thread_args_v)
 
                 uint8x8_t result = vand_u8(h_count, v_count);
 
+                any = vorr_u8(any, result);
                 vst1_u8(&dst[xx], result);
             }
             for (; xx < width - 1; xx++)
@@ -889,6 +895,7 @@ static void mask_filter_work(void *thread_args_v)
                 const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
                 const int v_count = curp[xx] & cur[xx] & curn[xx];
 
+                any_tail |= h_count & v_count;
                 dst[xx] = h_count & v_count;
             }
             curp += stride;
@@ -897,6 +904,7 @@ static void mask_filter_work(void *thread_args_v)
             dst += stride;
         }
     }
+    thread_args->nonzero = (vmaxv_u8(any) | any_tail) != 0;
 }
 #else
 static void mask_filter_work(void *thread_args_v)
@@ -942,6 +950,7 @@ static void mask_filter_work(void *thread_args_v)
     uint8_t *dst = (pv->filter_mode == FILTER_CLASSIC) ?
                      &pv->mask_filtered->plane[0].data[c * stride + 1] :
                      &pv->mask_temp->plane[0].data[c * stride + 1] ;
+    int any = 0;
 
     for (int yy = start; yy < stop; yy++)
     {
@@ -958,12 +967,14 @@ static void mask_filter_work(void *thread_args_v)
             {
                 dst[xx] = h_count & v_count;
             }
+            any |= dst[xx];
         }
         curp += stride;
         cur += stride;
         curn += stride;
         dst += stride;
     }
+    thread_args->nonzero = any != 0;
 }
 #endif
 
@@ -1060,6 +1071,27 @@ static int comb_segmenter(hb_filter_private_t *pv)
     if (pv->mode & MODE_FILTER)
     {
         taskset_cycle(&pv->mask_filter_taskset);
+
+        // An empty filtered mask stays empty through erode/dilate, so every
+        // block score would be 0. Skip the remaining passes in that case.
+        // mask_temp/mask_filtered rows not rewritten here are rewritten by
+        // the next full pass before being read again.
+        if (pv->block_threshold / 2 > 0)
+        {
+            int any = 0;
+            for (int ii = 0; ii < pv->cpu_count && !any; ii++)
+            {
+                comb_detect_thread_arg_t *thread_args =
+                    taskset_thread_args(&pv->mask_filter_taskset, ii);
+                any = thread_args->nonzero;
+            }
+            if (!any)
+            {
+                reset_combing_results(pv);
+                return check_combing_results(pv);
+            }
+        }
+
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
             taskset_cycle(&pv->mask_erode_taskset);
