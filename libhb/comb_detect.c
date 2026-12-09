@@ -41,6 +41,7 @@ typedef struct comb_detect_thread_arg_s
     hb_filter_private_t *pv;
     int segment_start[3];
     int segment_height[3];
+    uint8_t *fused_rows;
 } comb_detect_thread_arg_t;
 
 struct hb_filter_private_s
@@ -95,6 +96,11 @@ struct hb_filter_private_s
     taskset_t          mask_filter_taskset; // Threads for comb detect mask filter
     taskset_t          mask_erode_taskset;  // Threads for comb detect mask erode
     taskset_t          mask_dilate_taskset; // Threads for comb detect mask dilate
+
+    // Erode/dilate filtering fused into a single mask_filter_taskset pass
+    int                fused_erode_dilate;
+    uint8_t           *fused_rows;
+    int                fused_row_size;
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
@@ -456,6 +462,291 @@ static void check_combing_mask(hb_filter_private_t *pv, int segment, int start, 
 #endif
 
 #if defined(__aarch64__)
+static inline void mask_dilate_row(const uint8_t *curp, const uint8_t *cur,
+                                   const uint8_t *curn, uint8_t *dst,
+                                   const int width)
+{
+    const int dilation_threshold = 4;
+    uint8x8_t threshold = vdup_n_u8(dilation_threshold);
+    uint8x8_t zero_vector = vdup_n_u8(0);
+    uint8x8_t result_if_nonzero = vdup_n_u8(1);
+
+    int xx = 1;
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
+        uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+
+        uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
+        uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
+        uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
+
+        uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
+        uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
+        uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
+        uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+
+        uint8x8_t result_8 = vcge_u8(sum, threshold);
+        uint8x8_t result = vand_u8(result_8, result_if_nonzero);
+        uint8x8_t nonzero_mask = vcgt_u8(cur_vec, zero_vector);
+
+        result = vbsl_u8(nonzero_mask, result_if_nonzero, result);
+        vst1_u8(&dst[xx], result);
+    }
+    for (; xx < width - 1; xx++)
+    {
+        if (cur[xx])
+        {
+            dst[xx] = 1;
+            continue;
+        }
+        const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
+                          cur[xx-1]  +            cur [xx+1] +
+                          curn[xx-1] + curn[xx] + curn[xx+1];
+
+        dst[xx] = count >= dilation_threshold;
+    }
+}
+
+static inline void mask_erode_row(const uint8_t *curp, const uint8_t *cur,
+                                  const uint8_t *curn, uint8_t *dst,
+                                  const int width)
+{
+    const int erosion_threshold = 2;
+    uint8x8_t threshold = vdup_n_u8(erosion_threshold);
+    uint8x8_t result_if_zero = vdup_n_u8(0);
+    uint8x8_t conv_vector = vdup_n_u8(1);
+
+    int xx = 1;
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
+        uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+
+        uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
+        uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
+        uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
+
+        uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
+        uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
+        uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
+        uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+
+        uint8x8_t result = vcge_u8(sum, threshold);
+        result = vand_u8(result, conv_vector);
+        uint8x8_t nonzero_mask = vceq_u8(cur_vec, result_if_zero);
+
+        result = vbsl_u8(nonzero_mask, result_if_zero, result);
+        vst1_u8(&dst[xx], result);
+    }
+    for (; xx < width - 1; xx++)
+    {
+        if (cur[xx] == 0)
+        {
+            dst[xx] = 0;
+            continue;
+        }
+        const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
+                          cur [xx-1] +            cur [xx+1] +
+                          curn[xx-1] + curn[xx] + curn[xx+1];
+
+        dst[xx] = count >= erosion_threshold;
+    }
+}
+
+static inline void mask_filter_row(const uint8_t *curp, const uint8_t *cur,
+                                   const uint8_t *curn, uint8_t *dst,
+                                   const int width)
+{
+    int xx = 1;
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t curp_vec = vld1_u8(&curp[xx]);
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curn_vec = vld1_u8(&curn[xx]);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t h_count = vand_u8(vand_u8(cur_left, cur_vec), cur_right);
+        uint8x8_t v_count = vand_u8(vand_u8(curp_vec, cur_vec), curn_vec);
+
+        uint8x8_t result = vand_u8(h_count, v_count);
+
+        vst1_u8(&dst[xx], result);
+    }
+    for (; xx < width - 1; xx++)
+    {
+        const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
+        const int v_count = curp[xx] & cur[xx] & curn[xx];
+
+        dst[xx] = h_count & v_count;
+    }
+}
+
+// Returns nonzero when row[1] .. row[width] (every byte the row kernels can
+// read from a row, including the border/padding byte at row[width]) are zero.
+static inline int mask_row_is_zero(const uint8_t *row, const int width)
+{
+    uint8x16_t acc = vdupq_n_u8(0);
+    int x = 1;
+    for (; x + 16 <= width + 1; x += 16)
+    {
+        acc = vorrq_u8(acc, vld1q_u8(&row[x]));
+    }
+    uint8_t rest = vmaxvq_u8(acc);
+    for (; x <= width; x++)
+    {
+        rest |= row[x];
+    }
+    return rest == 0;
+}
+
+/*
+ * Runs mask filter, erode, dilate and erode for one segment in a single pass.
+ * Each stage's rows are produced into a small per-thread ring of rows that
+ * stays in L1, with halo rows recomputed at segment boundaries. Row 0,
+ * row height - 1 and the never-written border bytes of each stage are read
+ * from the shared buffer that stage writes in the staged path, so the final
+ * mask_filtered contents are identical to the staged path. A stage row whose
+ * inputs are entirely zero produces an all-zero row, so it is cleared
+ * instead of computed.
+ */
+static void mask_filter_erode_dilate_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+
+    const int width  = pv->mask->plane[0].width;
+    const int height = pv->mask->plane[0].height;
+    const int stride = pv->mask->plane[0].stride;
+    const int row_size = pv->fused_row_size;
+
+    const int segment_start = thread_args->segment_start[0];
+    const int segment_stop  = segment_start + thread_args->segment_height[0];
+    const int start = segment_start == 0 ? 1 : segment_start;
+    const int stop  = segment_stop == height ? height - 1 : segment_stop;
+    if (start >= stop)
+    {
+        return;
+    }
+
+    const uint8_t *mask   = pv->mask->plane[0].data;
+    uint8_t *temp         = pv->mask_temp->plane[0].data;
+    uint8_t *filtered     = pv->mask_filtered->plane[0].data;
+    uint8_t *ring         = thread_args->fused_rows;
+
+    // Stage 0: filter -> mask_temp, 1: erode -> mask_filtered, 2: dilate -> mask_temp
+    uint8_t *const stage_dst[3] = { temp, filtered, temp };
+    int zero[3][4];
+
+    const int f_lo  = FFMAX(start - 3, 1), f_hi  = FFMIN(stop + 2, height - 2);
+    const int e1_lo = FFMAX(start - 2, 1), e1_hi = FFMIN(stop + 1, height - 2);
+    const int d_lo  = FFMAX(start - 1, 1), d_hi  = FFMIN(stop,     height - 2);
+
+#define FUSED_SLOT(stage, r) (ring + ((stage) * 4 + ((r) & 3)) * row_size)
+#define FUSED_ROW(stage, r) (((r) == 0 || (r) == height - 1) ? \
+            stage_dst[stage] + (r) * stride : FUSED_SLOT(stage, r))
+#define FUSED_ZERO(stage, r) (((r) == 0 || (r) == height - 1) ? \
+            mask_row_is_zero(stage_dst[stage] + (r) * stride, width) : zero[stage][(r) & 3])
+
+    for (int t = start - 3; t <= stop + 2; t++)
+    {
+        int r;
+        uint8_t *dst;
+        const uint8_t *src;
+
+        r = t;
+        if (r >= f_lo && r <= f_hi)
+        {
+            dst = FUSED_SLOT(0, r);
+            src = stage_dst[0] + r * stride;
+            dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
+            const uint8_t *m = mask + r * stride;
+            if (mask_row_is_zero(m, width))
+            {
+                if (width > 2) memset(dst + 2, 0, width - 2);
+                zero[0][r & 3] = (dst[1] | dst[width]) == 0;
+            }
+            else
+            {
+                mask_filter_row(m - stride + 1, m + 1, m + stride + 1, dst + 1, width);
+                zero[0][r & 3] = mask_row_is_zero(dst, width);
+            }
+        }
+
+        r = t - 1;
+        if (r >= e1_lo && r <= e1_hi)
+        {
+            dst = FUSED_SLOT(1, r);
+            src = stage_dst[1] + r * stride;
+            dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
+            if (FUSED_ZERO(0, r))
+            {
+                if (width > 2) memset(dst + 2, 0, width - 2);
+                zero[1][r & 3] = (dst[1] | dst[width]) == 0;
+            }
+            else
+            {
+                mask_erode_row(FUSED_ROW(0, r - 1) + 1, FUSED_ROW(0, r) + 1,
+                               FUSED_ROW(0, r + 1) + 1, dst + 1, width);
+                zero[1][r & 3] = mask_row_is_zero(dst, width);
+            }
+        }
+
+        r = t - 2;
+        if (r >= d_lo && r <= d_hi)
+        {
+            dst = FUSED_SLOT(2, r);
+            src = stage_dst[2] + r * stride;
+            dst[0] = src[0]; dst[1] = src[1]; dst[width] = src[width];
+            if (FUSED_ZERO(1, r - 1) && FUSED_ZERO(1, r) && FUSED_ZERO(1, r + 1))
+            {
+                if (width > 2) memset(dst + 2, 0, width - 2);
+                zero[2][r & 3] = (dst[1] | dst[width]) == 0;
+            }
+            else
+            {
+                mask_dilate_row(FUSED_ROW(1, r - 1) + 1, FUSED_ROW(1, r) + 1,
+                                FUSED_ROW(1, r + 1) + 1, dst + 1, width);
+                zero[2][r & 3] = mask_row_is_zero(dst, width);
+            }
+        }
+
+        r = t - 3;
+        if (r >= start && r < stop)
+        {
+            dst = filtered + r * stride;
+            if (FUSED_ZERO(2, r))
+            {
+                if (width > 2) memset(dst + 2, 0, width - 2);
+            }
+            else
+            {
+                mask_erode_row(FUSED_ROW(2, r - 1) + 1, FUSED_ROW(2, r) + 1,
+                               FUSED_ROW(2, r + 1) + 1, dst + 1, width);
+            }
+        }
+    }
+#undef FUSED_SLOT
+#undef FUSED_ROW
+#undef FUSED_ZERO
+}
+#endif
+
+#if defined(__aarch64__)
 static void mask_dilate_work(void *thread_args_v)
 {
     comb_detect_thread_arg_t *thread_args = thread_args_v;
@@ -463,8 +754,6 @@ static void mask_dilate_work(void *thread_args_v)
 
     const int segment_start = thread_args->segment_start[0];
     const int segment_stop = segment_start + thread_args->segment_height[0];
-
-    const int dilation_threshold = 4;
 
     const int width = pv->mask_filtered->plane[0].width;
     const int height = pv->mask_filtered->plane[0].height;
@@ -501,52 +790,9 @@ static void mask_dilate_work(void *thread_args_v)
     uint8_t *curn = &pv->mask_filtered->plane[0].data[n * stride + 1];
     uint8_t *dst = &pv->mask_temp->plane[0].data[c * stride + 1];
 
-    uint8x8_t threshold = vdup_n_u8(dilation_threshold);
-    uint8x8_t zero_vector = vdup_n_u8(0);
-    uint8x8_t result_if_nonzero = vdup_n_u8(1);
     for (int yy = start; yy < stop; yy++)
     {
-        int xx = 1;
-        for (; xx < width - 8; xx += 8)
-        {
-            uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
-            uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
-            uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
-
-            uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
-            uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
-
-            uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
-            uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
-
-            uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
-            uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
-
-            uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
-            uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
-            uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
-            uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
-
-            uint8x8_t result_8 = vcge_u8(sum, threshold);
-            uint8x8_t result = vand_u8(result_8, result_if_nonzero);
-            uint8x8_t nonzero_mask = vcgt_u8(cur_vec, zero_vector);
-
-            result = vbsl_u8(nonzero_mask, result_if_nonzero, result);
-            vst1_u8(&dst[xx], result);
-        }
-        for (; xx < width - 1; xx++)
-        {
-            if (cur[xx])
-            {
-                dst[xx] = 1;
-                continue;
-            }
-            const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
-                              cur[xx-1]  +            cur [xx+1] +
-                              curn[xx-1] + curn[xx] + curn[xx+1];
-
-            dst[xx] = count >= dilation_threshold;
-        }
+        mask_dilate_row(curp, cur, curn, dst, width);
         curp += stride;
         cur += stride;
         curn += stride;
@@ -632,8 +878,6 @@ static void mask_erode_work(void *thread_args_v)
     const int segment_start = thread_args->segment_start[0];
     const int segment_stop = segment_start + thread_args->segment_height[0];
 
-    const int erosion_threshold = 2;
-
     const int width = pv->mask_filtered->plane[0].width;
     const int height = pv->mask_filtered->plane[0].height;
     const int stride = pv->mask_filtered->plane[0].stride;
@@ -669,54 +913,9 @@ static void mask_erode_work(void *thread_args_v)
     const uint8_t *curn = &pv->mask_temp->plane[0].data[n * stride + 1];
     uint8_t *dst = &pv->mask_filtered->plane[0].data[c * stride + 1];
 
-    uint8x8_t threshold = vdup_n_u8(erosion_threshold);
-    uint8x8_t result_if_zero = vdup_n_u8(0);
-    uint8x8_t conv_vector = vdup_n_u8(1);
-
     for (int yy = start; yy < stop; yy++)
     {
-        int xx = 1;
-        for (; xx < width - 8; xx += 8)
-        {
-            uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
-            uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
-            uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
-
-            uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
-            uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
-
-            uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
-            uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
-
-            uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
-            uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
-
-            uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
-            uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
-            uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
-            uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
-
-            uint8x8_t result = vcge_u8(sum, threshold);
-            result = vand_u8(result, conv_vector);
-            uint8x8_t nonzero_mask = vceq_u8(cur_vec, result_if_zero); 
-
-            result = vbsl_u8(nonzero_mask, result_if_zero, result);
-            vst1_u8(&dst[xx], result);
-
-        }
-        for (; xx < width - 1; xx++)
-        {
-            if (cur[xx] == 0)
-            {
-                dst[xx] = 0;
-                continue;
-            }
-            const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
-                              cur [xx-1] +            cur [xx+1] +
-                              curn[xx-1] + curn[xx] + curn[xx+1];
-
-            dst[xx] = count >= erosion_threshold;
-        }
+        mask_erode_row(curp, cur, curn, dst, width);
         curp += stride;
         cur += stride;
         curn += stride;
@@ -867,30 +1066,7 @@ static void mask_filter_work(void *thread_args_v)
     {
         for (int yy = start; yy < stop; yy++)
         {
-            int xx = 1;
-            for (; xx < width - 8; xx += 8)
-            {
-                uint8x8_t curp_vec = vld1_u8(&curp[xx]);
-                uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
-                uint8x8_t curn_vec = vld1_u8(&curn[xx]);
-
-                uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
-                uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
-
-                uint8x8_t h_count = vand_u8(vand_u8(cur_left, cur_vec), cur_right);
-                uint8x8_t v_count = vand_u8(vand_u8(curp_vec, cur_vec), curn_vec);
-
-                uint8x8_t result = vand_u8(h_count, v_count);
-
-                vst1_u8(&dst[xx], result);
-            }
-            for (; xx < width - 1; xx++)
-            {
-                const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
-                const int v_count = curp[xx] & cur[xx] & curn[xx];
-
-                dst[xx] = h_count & v_count;
-            }
+            mask_filter_row(curp, cur, curn, dst, width);
             curp += stride;
             cur += stride;
             curn += stride;
@@ -1060,7 +1236,7 @@ static int comb_segmenter(hb_filter_private_t *pv)
     if (pv->mode & MODE_FILTER)
     {
         taskset_cycle(&pv->mask_filter_taskset);
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        if (pv->filter_mode == FILTER_ERODE_DILATE && !pv->fused_erode_dilate)
         {
             taskset_cycle(&pv->mask_erode_taskset);
             taskset_cycle(&pv->mask_dilate_taskset);
@@ -1318,8 +1494,22 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
     if (pv->mode & MODE_FILTER)
     {
+#if defined(__aarch64__)
+        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        {
+            // 3 intermediate stages x 4 ring rows per thread, with room for
+            // the NEON row kernels' reads past the last column.
+            pv->fused_row_size = (pv->mask->plane[0].stride + 64 + 63) & ~63;
+            pv->fused_rows = calloc((size_t)pv->cpu_count * 12, pv->fused_row_size);
+            pv->fused_erode_dilate = pv->fused_rows != NULL;
+        }
+#endif
         if (taskset_init(&pv->mask_filter_taskset, "mask_filter_segment", pv->cpu_count,
-                         sizeof(comb_detect_thread_arg_t), mask_filter_work) == 0)
+                         sizeof(comb_detect_thread_arg_t),
+#if defined(__aarch64__)
+                         pv->fused_erode_dilate ? mask_filter_erode_dilate_work :
+#endif
+                         mask_filter_work) == 0)
         {
             hb_error( "mask filter could not initialize taskset" );
             return -1;
@@ -1334,6 +1524,11 @@ static int comb_detect_init(hb_filter_object_t *filter,
             thread_args->pv = pv;
             thread_args->arg.segment = ii;
             thread_args->arg.taskset = &pv->mask_filter_taskset;
+            if (pv->fused_erode_dilate)
+            {
+                thread_args->fused_rows = pv->fused_rows +
+                                          (size_t)ii * 12 * pv->fused_row_size;
+            }
 
             for (int pp = 0; pp < 3; pp++)
             {
@@ -1360,7 +1555,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
             comb_detect_prev_thread_args = thread_args;
         }
 
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        if (pv->filter_mode == FILTER_ERODE_DILATE && !pv->fused_erode_dilate)
         {
             if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
                              sizeof(comb_detect_thread_arg_t), mask_erode_work) == 0)
@@ -1469,12 +1664,13 @@ static void comb_detect_close(hb_filter_object_t *filter)
     if (pv->mode & MODE_FILTER)
     {
         taskset_fini( &pv->mask_filter_taskset );
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        if (pv->filter_mode == FILTER_ERODE_DILATE && !pv->fused_erode_dilate)
         {
             taskset_fini(&pv->mask_erode_taskset);
             taskset_fini(&pv->mask_dilate_taskset);
         }
     }
+    free(pv->fused_rows);
 
     hb_buffer_list_close(&pv->out_list);
 
