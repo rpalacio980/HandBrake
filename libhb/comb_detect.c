@@ -978,6 +978,14 @@ static void comb_detect_check_work(void *thread_args_v)
 
     if (pv->mode & MODE_FILTER)
     {
+        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        {
+            // Final erode pass, fused into the check. Erode output rows
+            // depend only on the dilated mask (complete at this point), and
+            // the check only reads rows of its own segment, so no extra
+            // barrier is needed between the two.
+            mask_erode_work(thread_args_v);
+        }
         check_filtered_combing_mask(pv, segment, segment_start, segment_stop);
     }
     else
@@ -1064,7 +1072,7 @@ static int comb_segmenter(hb_filter_private_t *pv)
         {
             taskset_cycle(&pv->mask_erode_taskset);
             taskset_cycle(&pv->mask_dilate_taskset);
-            taskset_cycle(&pv->mask_erode_taskset);
+            // The second erode runs inside comb_detect_check_work
         }
     }
     reset_combing_results(pv);
