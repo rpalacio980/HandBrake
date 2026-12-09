@@ -242,12 +242,10 @@ static void FUNC(blend_filter_line)(const filter_param_t *filter,
     int16x8_t tap2 = vdupq_n_s16(filter->tap[2]);
     int16x8_t tap3 = vdupq_n_s16(filter->tap[3]);
     int16x8_t tap4 = vdupq_n_s16(filter->tap[4]);
+    (void)crop_table;
 
-    int16x8_t filter_norm_vec = vdupq_n_s16(-filter->normalize);
-    int16x8_t offset = vdupq_n_s16(1024);
     for (int x = 0; x < width; x += 8)
     {
-        uint16_t cr_table_vec[8];
         int16x8_t up2_pixels = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cur + x + up2)));
         int16x8_t up1_pixels = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cur + x + up1)));
         int16x8_t current_pixels = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(cur + x )));
@@ -262,16 +260,9 @@ static void FUNC(blend_filter_line)(const filter_param_t *filter,
 
         result = vshrq_n_s16(result, 3);
 
-        uint16x8_t result_u16 = vreinterpretq_u16_s16(vaddq_s16(result, offset));
-        vst1q_u16(cr_table_vec, result_u16);
-        dst[x+0] = crop_table[cr_table_vec[0]];
-        dst[x+1] = crop_table[cr_table_vec[1]];
-        dst[x+2] = crop_table[cr_table_vec[2]];
-        dst[x+3] = crop_table[cr_table_vec[3]];
-        dst[x+4] = crop_table[cr_table_vec[4]];
-        dst[x+5] = crop_table[cr_table_vec[5]];
-        dst[x+6] = crop_table[cr_table_vec[6]];
-        dst[x+7] = crop_table[cr_table_vec[7]];
+        // The 8-bit crop_table maps result + 1024 to clamp(result, 0, 255),
+        // which is exactly a signed-to-unsigned saturating narrow.
+        vst1_u8(dst + x, vqmovun_s16(result));
     }
 }
 #endif
