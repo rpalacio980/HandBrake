@@ -26,6 +26,13 @@ taskset_init( taskset_t *ts, const char *descr, int thread_count, size_t arg_siz
 
     ts->arg_size = arg_size;
 
+    ts->done_lock = hb_lock_init();
+    if (ts->done_lock == NULL)
+        goto fail;
+    ts->done_cond = hb_cond_init();
+    if (ts->done_cond == NULL)
+        goto fail;
+
     if( arg_size != 0 )
     {
         ts->task_threads_args = malloc( arg_size * ts->thread_count );
@@ -64,6 +71,10 @@ taskset_init( taskset_t *ts, const char *descr, int thread_count, size_t arg_siz
     return (1);
 
 fail:
+    if (ts->done_cond)
+        hb_cond_close(&ts->done_cond);
+    if (ts->done_lock)
+        hb_lock_close(&ts->done_lock);
     switch (init_step)
     {
         default:
@@ -110,6 +121,8 @@ taskset_cycle( taskset_t *ts )
         ts->task_thread_started = 1;
     }
 
+    __atomic_store_n(&ts->pending, ts->thread_count, __ATOMIC_RELAXED);
+
     /*
      * Signal all threads that their work is available.
      */
@@ -122,20 +135,17 @@ taskset_cycle( taskset_t *ts )
     }
 
     /*
-     * Wait until all threads have completed.  Note that we must
-     * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)
-     * may unblock prematurely.
+     * Wait until all threads have completed.  Workers count down a shared
+     * pending counter and only the last one signals, so the caller sleeps
+     * at most once per cycle.  Note that we must loop here as hb_cond_wait()
+     * on some platforms (e.g pthread_cond_wait) may unblock prematurely.
      */
-    for ( i = 0; i < ts->thread_count; i++ )
+    hb_lock(ts->done_lock);
+    while (__atomic_load_n(&ts->pending, __ATOMIC_ACQUIRE) > 0)
     {
-        taskset_thread_t *thread = taskset_thread( ts, i );
-        hb_lock( thread->lock );
-        while (!thread->complete) {
-            hb_cond_wait( thread->complete_cond, thread->lock);
-        }
-        thread->complete = 0;
-        hb_unlock( thread->lock );
+        hb_cond_wait(ts->done_cond, ts->done_lock);
     }
+    hb_unlock(ts->done_lock);
 }
 
 /*
@@ -172,6 +182,22 @@ taskset_thread_complete( taskset_thread_t *thread )
     hb_unlock( thread->lock );
 }
 
+/*
+ * Current thread has finished its work for this cycle.  The last thread
+ * to finish wakes the caller waiting in taskset_cycle().
+ */
+static void
+taskset_thread_done( taskset_t *ts )
+{
+    // Only the last finisher takes the lock, so workers do not contend on it.
+    if (__atomic_sub_fetch(&ts->pending, 1, __ATOMIC_ACQ_REL) == 0)
+    {
+        hb_lock(ts->done_lock);
+        hb_cond_signal(ts->done_cond);
+        hb_unlock(ts->done_lock);
+    }
+}
+
 static void
 taskset_thread_f( void *thread_args_v )
 {
@@ -196,7 +222,7 @@ taskset_thread_f( void *thread_args_v )
 
         thread_args->taskset->work_func( thread_args_v );
 
-        taskset_thread_complete( thread );
+        taskset_thread_done( thread_args->taskset );
     }
 
     /*
@@ -253,6 +279,9 @@ taskset_fini( taskset_t *ts )
     }
 
     free( ts->task_threads );
+
+    hb_cond_close(&ts->done_cond);
+    hb_lock_close(&ts->done_lock);
 
     if( ts->task_threads_args != NULL )
         free( ts->task_threads_args );

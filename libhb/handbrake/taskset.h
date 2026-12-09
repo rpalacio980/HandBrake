@@ -30,6 +30,9 @@ typedef struct hb_taskset_s {
     uint8_t          * task_threads_args;
     int                task_thread_started;
     taskset_thread_t * task_threads;
+    hb_lock_t        * done_lock;
+    hb_cond_t        * done_cond;
+    int                pending;
 } taskset_t;
 
 typedef struct hb_taskset_thread_arg_s {
