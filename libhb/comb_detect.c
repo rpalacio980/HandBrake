@@ -504,9 +504,35 @@ static void mask_dilate_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(dilation_threshold);
     uint8x8_t zero_vector = vdup_n_u8(0);
     uint8x8_t result_if_nonzero = vdup_n_u8(1);
+    const uint8x16_t threshold_q = vdupq_n_u8(dilation_threshold);
+    const uint8x16_t one_q = vdupq_n_u8(1);
+    const uint8x8_t zero_d = vdup_n_u8(0);
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        // 16 lanes per step; the tail load is 8 bytes so the read bound
+        // matches the 8-lane loop below.
+        for (; xx < width - 16; xx += 16)
+        {
+            const uint8x16_t curp_left = vld1q_u8(&curp[xx-1]);
+            const uint8x16_t cur_left  = vld1q_u8(&cur[xx-1]);
+            const uint8x16_t curn_left = vld1q_u8(&curn[xx-1]);
+            const uint8x16_t curp_hi = vcombine_u8(vld1_u8(&curp[xx+15]), zero_d);
+            const uint8x16_t cur_hi  = vcombine_u8(vld1_u8(&cur[xx+15]), zero_d);
+            const uint8x16_t curn_hi = vcombine_u8(vld1_u8(&curn[xx+15]), zero_d);
+
+            const uint8x16_t sum_p = vaddq_u8(vaddq_u8(curp_left, vextq_u8(curp_left, curp_hi, 1)),
+                                              vextq_u8(curp_left, curp_hi, 2));
+            const uint8x16_t cur_vec = vextq_u8(cur_left, cur_hi, 1);
+            const uint8x16_t sum_c = vaddq_u8(cur_left, vextq_u8(cur_left, cur_hi, 2));
+            const uint8x16_t sum_n = vaddq_u8(vaddq_u8(curn_left, vextq_u8(curn_left, curn_hi, 1)),
+                                              vextq_u8(curn_left, curn_hi, 2));
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(sum_p, sum_c), sum_n);
+
+            uint8x16_t result = vandq_u8(vcgeq_u8(sum, threshold_q), one_q);
+            result = vbslq_u8(vtstq_u8(cur_vec, cur_vec), one_q, result);
+            vst1q_u8(&dst[xx], result);
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -672,10 +698,37 @@ static void mask_erode_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(erosion_threshold);
     uint8x8_t result_if_zero = vdup_n_u8(0);
     uint8x8_t conv_vector = vdup_n_u8(1);
+    const uint8x16_t threshold_q = vdupq_n_u8(erosion_threshold);
+    const uint8x16_t one_q = vdupq_n_u8(1);
+    const uint8x8_t zero_d = vdup_n_u8(0);
 
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        // 16 lanes per step; the tail load is 8 bytes so the read bound
+        // matches the 8-lane loop below.
+        for (; xx < width - 16; xx += 16)
+        {
+            const uint8x16_t curp_left = vld1q_u8(&curp[xx-1]);
+            const uint8x16_t cur_left  = vld1q_u8(&cur[xx-1]);
+            const uint8x16_t curn_left = vld1q_u8(&curn[xx-1]);
+            const uint8x16_t curp_hi = vcombine_u8(vld1_u8(&curp[xx+15]), zero_d);
+            const uint8x16_t cur_hi  = vcombine_u8(vld1_u8(&cur[xx+15]), zero_d);
+            const uint8x16_t curn_hi = vcombine_u8(vld1_u8(&curn[xx+15]), zero_d);
+
+            const uint8x16_t sum_p = vaddq_u8(vaddq_u8(curp_left, vextq_u8(curp_left, curp_hi, 1)),
+                                              vextq_u8(curp_left, curp_hi, 2));
+            const uint8x16_t cur_vec = vextq_u8(cur_left, cur_hi, 1);
+            const uint8x16_t sum_c = vaddq_u8(cur_left, vextq_u8(cur_left, cur_hi, 2));
+            const uint8x16_t sum_n = vaddq_u8(vaddq_u8(curn_left, vextq_u8(curn_left, curn_hi, 1)),
+                                              vextq_u8(curn_left, curn_hi, 2));
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(sum_p, sum_c), sum_n);
+
+            uint8x16_t result = vandq_u8(vcgeq_u8(sum, threshold_q), one_q);
+            // cur == 0 -> 0, otherwise the threshold result
+            result = vandq_u8(result, vtstq_u8(cur_vec, cur_vec));
+            vst1q_u8(&dst[xx], result);
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
