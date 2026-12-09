@@ -1000,6 +1000,16 @@ static void attribute_align_thread hb_thread_func( void * _t )
     pthread_setname_np( t->name );
 #endif
 
+#if defined( SYS_MINGW )
+    /* libhb pipeline and taskset threads run short bursts between waits.
+       At the same priority as the encoder's own worker threads they queue
+       behind them for a CPU each time they are woken, which stalls the
+       serial filter chain and taskset barriers.  Run them one level above
+       normal (relative to the process priority class) so they are scheduled
+       promptly; their total CPU use is unchanged. */
+    SetThreadPriority( GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL );
+#endif
+
     /* Start the actual routine */
     t->function( t->arg );
 
