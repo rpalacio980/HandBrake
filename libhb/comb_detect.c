@@ -504,9 +504,39 @@ static void mask_dilate_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(dilation_threshold);
     uint8x8_t zero_vector = vdup_n_u8(0);
     uint8x8_t result_if_nonzero = vdup_n_u8(1);
+    const uint8x16_t threshold16 = vdupq_n_u8(dilation_threshold);
+    const uint8x16_t one16 = vdupq_n_u8(1);
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        for (; xx + 16 <= width - 1; xx += 16)
+        {
+            const uint8x16_t p_l = vld1q_u8(&curp[xx-1]);
+            const uint8x16_t p_c = vld1q_u8(&curp[xx]);
+            const uint8x16_t p_r = vld1q_u8(&curp[xx+1]);
+            const uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+            const uint8x16_t c_c = vld1q_u8(&cur[xx]);
+            const uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+            const uint8x16_t n_l = vld1q_u8(&curn[xx-1]);
+            const uint8x16_t n_c = vld1q_u8(&curn[xx]);
+            const uint8x16_t n_r = vld1q_u8(&curn[xx+1]);
+
+            const uint8x16_t any = vorrq_u8(vorrq_u8(vorrq_u8(p_l, p_c), vorrq_u8(p_r, c_l)),
+                                            vorrq_u8(vorrq_u8(c_c, c_r),
+                                                     vorrq_u8(vorrq_u8(n_l, n_c), n_r)));
+            if (vmaxvq_u8(any) == 0)
+            {
+                // Whole 3x18 neighbourhood is empty: output is all zero
+                vst1q_u8(&dst[xx], any);
+                continue;
+            }
+
+            // 8-neighbour count (center excluded), same as the scalar path
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(vaddq_u8(p_l, p_c), vaddq_u8(p_r, c_l)),
+                                            vaddq_u8(vaddq_u8(c_r, n_l), vaddq_u8(n_c, n_r)));
+            const uint8x16_t result = vorrq_u8(vcgeq_u8(sum, threshold16), vtstq_u8(c_c, c_c));
+            vst1q_u8(&dst[xx], vandq_u8(result, one16));
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -672,10 +702,36 @@ static void mask_erode_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(erosion_threshold);
     uint8x8_t result_if_zero = vdup_n_u8(0);
     uint8x8_t conv_vector = vdup_n_u8(1);
+    const uint8x16_t threshold16 = vdupq_n_u8(erosion_threshold);
+    const uint8x16_t one16 = vdupq_n_u8(1);
 
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        for (; xx + 16 <= width - 1; xx += 16)
+        {
+            const uint8x16_t c_c = vld1q_u8(&cur[xx]);
+            if (vmaxvq_u8(c_c) == 0)
+            {
+                // Erosion keeps zero pixels zero
+                vst1q_u8(&dst[xx], c_c);
+                continue;
+            }
+            const uint8x16_t p_l = vld1q_u8(&curp[xx-1]);
+            const uint8x16_t p_c = vld1q_u8(&curp[xx]);
+            const uint8x16_t p_r = vld1q_u8(&curp[xx+1]);
+            const uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+            const uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+            const uint8x16_t n_l = vld1q_u8(&curn[xx-1]);
+            const uint8x16_t n_c = vld1q_u8(&curn[xx]);
+            const uint8x16_t n_r = vld1q_u8(&curn[xx+1]);
+
+            // 8-neighbour count (center excluded), same as the scalar path
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(vaddq_u8(p_l, p_c), vaddq_u8(p_r, c_l)),
+                                            vaddq_u8(vaddq_u8(c_r, n_l), vaddq_u8(n_c, n_r)));
+            const uint8x16_t result = vandq_u8(vcgeq_u8(sum, threshold16), vtstq_u8(c_c, c_c));
+            vst1q_u8(&dst[xx], vandq_u8(result, one16));
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -868,6 +924,16 @@ static void mask_filter_work(void *thread_args_v)
         for (int yy = start; yy < stop; yy++)
         {
             int xx = 1;
+            for (; xx + 16 <= width - 1; xx += 16)
+            {
+                const uint8x16_t c_l = vld1q_u8(&cur[xx-1]);
+                const uint8x16_t c_c = vld1q_u8(&cur[xx]);
+                const uint8x16_t c_r = vld1q_u8(&cur[xx+1]);
+                const uint8x16_t p_c = vld1q_u8(&curp[xx]);
+                const uint8x16_t n_c = vld1q_u8(&curn[xx]);
+                vst1q_u8(&dst[xx], vandq_u8(vandq_u8(vandq_u8(c_l, c_c), c_r),
+                                            vandq_u8(p_c, n_c)));
+            }
             for (; xx < width - 8; xx += 8)
             {
                 uint8x8_t curp_vec = vld1_u8(&curp[xx]);
