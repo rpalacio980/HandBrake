@@ -2210,7 +2210,18 @@ static void do_job(hb_job_t *job)
                 if (!filter->skip)
                 {
                     filter->fifo_in = fifo_in;
-                    filter->fifo_out = hb_fifo_init(FIFO_MINI, FIFO_MINI_WAKE);
+                    // With software frames, use a deeper fifo so bursty
+                    // consumers (e.g. a frame-threaded encoder) don't stall
+                    // the filter chain. Hardware frame pools may be fixed
+                    // size, so keep those pipelines shallow.
+                    if (job->hw_pix_fmt == AV_PIX_FMT_NONE)
+                    {
+                        filter->fifo_out = hb_fifo_init(FIFO_SMALL, FIFO_SMALL_WAKE);
+                    }
+                    else
+                    {
+                        filter->fifo_out = hb_fifo_init(FIFO_MINI, FIFO_MINI_WAKE);
+                    }
                     fifo_in = filter->fifo_out;
                 }
             }
