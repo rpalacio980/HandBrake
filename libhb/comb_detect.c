@@ -165,6 +165,9 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
 
     const int stride = pv->mask_filtered->plane[0].stride;
     const int width = pv->mask_filtered->plane[0].width;
+    // Debug mask/composite modes draw 128s into mask_filtered; otherwise
+    // every byte of it is 0 or 1.
+    const int mask_is_binary = !(pv->mode & (MODE_MASK | MODE_COMPOSITE));
 
     for (int y = start; y < (stop - block_height + 1); y = y + block_height)
     {
@@ -172,27 +175,45 @@ static void check_filtered_combing_mask(hb_filter_private_t *pv, int segment, in
         {
             int block_score = 0;
 
-            for (int block_y = 0; block_y < block_height; block_y++)
+            if (block_width == 16 && mask_is_binary)
             {
-                const int my = y + block_y;
-                const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[my * stride + x];
-
-                if (block_width == 16)
+                // Widening pairwise accumulate replaces one across-vector
+                // reduction per row with one per block.  Mask bytes are 0/1
+                // here, so per-row u8 sums never wrapped and the u16 total
+                // (at most 2 per lane per row) is identical.
+                const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[y * stride + x];
+                uint16x8_t acc = vdupq_n_u16(0);
+                for (int block_y = 0; block_y < block_height; block_y++)
                 {
-                    uint8x16_t mask = vld1q_u8(&mask_p[0]);
-                    block_score +=  vaddvq_u8(mask);
+                    acc = vpadalq_u8(acc, vld1q_u8(mask_p));
+                    mask_p += stride;
                 }
-                else
+                block_score = vaddlvq_u16(acc);
+            }
+            else
+            {
+                for (int block_y = 0; block_y < block_height; block_y++)
                 {
-                    int block_x = 0;
-                    for (; block_x < block_width-7; block_x += 8)
+                    const int my = y + block_y;
+                    const uint8_t *mask_p = &pv->mask_filtered->plane[0].data[my * stride + x];
+
+                    if (block_width == 16)
                     {
-                        uint8x8_t mask = vld1_u8(&mask_p[block_x]);
-                        block_score +=  vaddv_u8(mask);
-                    } 
-                    for (;block_x < block_width; block_x++)
+                        uint8x16_t mask = vld1q_u8(&mask_p[0]);
+                        block_score +=  vaddvq_u8(mask);
+                    }
+                    else
                     {
-                        block_score += mask_p[block_x];
+                        int block_x = 0;
+                        for (; block_x < block_width-7; block_x += 8)
+                        {
+                            uint8x8_t mask = vld1_u8(&mask_p[block_x]);
+                            block_score +=  vaddv_u8(mask);
+                        }
+                        for (;block_x < block_width; block_x++)
+                        {
+                            block_score += mask_p[block_x];
+                        }
                     }
                 }
             }
