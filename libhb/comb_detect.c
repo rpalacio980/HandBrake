@@ -28,6 +28,8 @@ Original "Faster" settings:
 #define FILTER_CLASSIC 1
 #define FILTER_ERODE_DILATE 2
 
+#define COMB_MIN_SEGMENT_ROWS 128
+
 #include "handbrake/handbrake.h"
 #include "handbrake/taskset.h"
 
@@ -88,6 +90,7 @@ struct hb_filter_private_s
     int                mask_box_y;
 
     int                cpu_count;
+    int                comb_check_cpu_cap;
     int                segment_height[3];
 
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
@@ -1182,6 +1185,26 @@ static int comb_detect_init(hb_filter_object_t *filter,
         pv->cpu_count = (height + (pv->segment_height[0] -1)) / pv->segment_height[0];
     }
 
+    // The comb check partitions the mask into a block grid derived from
+    // this thread count, so it keeps it unchanged.
+    pv->comb_check_cpu_cap = pv->cpu_count;
+
+    // Detection and the mask filter passes are computed row by row and do
+    // not depend on how rows are split between threads. Bound the number of
+    // segments so each has at least COMB_MIN_SEGMENT_ROWS rows: fewer worker
+    // wake/wait handoffs per pass and less per-segment overhead (gamma ring
+    // allocation and 4 halo rows of gamma expansion per segment).
+    int max_segments = height / COMB_MIN_SEGMENT_ROWS;
+    if (max_segments < 1)
+    {
+        max_segments = 1;
+    }
+    if (pv->cpu_count > max_segments)
+    {
+        pv->cpu_count = max_segments;
+        pv->segment_height[0] = (height / pv->cpu_count) & ~3;
+    }
+
     pv->segment_height[1] = hb_image_height(init->pix_fmt, pv->segment_height[0], 1);
     pv->segment_height[2] = hb_image_height(init->pix_fmt, pv->segment_height[0], 2);
 
@@ -1258,9 +1281,9 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
     pv->comb_check_nthreads = init->geometry.height / pv->block_height;
 
-    if (pv->comb_check_nthreads > pv->cpu_count)
+    if (pv->comb_check_nthreads > pv->comb_check_cpu_cap)
     {
-        pv->comb_check_nthreads = pv->cpu_count;
+        pv->comb_check_nthreads = pv->comb_check_cpu_cap;
     }
 
     pv->block_score = calloc(pv->comb_check_nthreads, sizeof(int));
