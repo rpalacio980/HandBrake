@@ -1081,6 +1081,34 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+static void comb_segmenter_balance(taskset_t *ts, int nthreads,
+                                   const hb_filter_init_t *init)
+{
+    // Split rows evenly (starts on multiples of 4) instead of giving the
+    // final segment the whole remainder.  Each stage ends at a barrier, so
+    // its latency is set by the largest segment.  Every row of these
+    // stages is computed independently of the row split, so masks are
+    // identical.
+    const int height = init->geometry.height;
+    for (int ii = 0; ii < nthreads; ii++)
+    {
+        comb_detect_thread_arg_t *thread_args = taskset_thread_args(ts, ii);
+        const int start = (int)(((int64_t)ii * height / nthreads) & ~3);
+        const int stop  = (ii == nthreads - 1) ? height :
+                          (int)(((int64_t)(ii + 1) * height / nthreads) & ~3);
+
+        for (int pp = 0; pp < 3; pp++)
+        {
+            const int plane_start = hb_image_height(init->pix_fmt, start, pp);
+            const int plane_stop  = (ii == nthreads - 1) ?
+                hb_image_height(init->pix_fmt, init->geometry.height, pp) :
+                hb_image_height(init->pix_fmt, stop, pp);
+            thread_args->segment_start[pp]  = plane_start;
+            thread_args->segment_height[pp] = plane_stop - plane_start;
+        }
+    }
+}
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1445,6 +1473,19 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
                 comb_detect_prev_thread_args = thread_args;
             }
+        }
+    }
+
+    // The comb check stage keeps its block-aligned split (its block grid
+    // depends on it); the per-row stages get an even split.
+    comb_segmenter_balance(&pv->comb_detect_filter_taskset, pv->cpu_count, init);
+    if (pv->mode & MODE_FILTER)
+    {
+        comb_segmenter_balance(&pv->mask_filter_taskset, pv->cpu_count, init);
+        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        {
+            comb_segmenter_balance(&pv->mask_erode_taskset, pv->cpu_count, init);
+            comb_segmenter_balance(&pv->mask_dilate_taskset, pv->cpu_count, init);
         }
     }
 
