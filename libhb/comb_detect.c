@@ -90,6 +90,10 @@ struct hb_filter_private_s
     int                cpu_count;
     int                segment_height[3];
 
+    // Per detect-segment gamma row rings, reused across frames.
+    float            **gamma_rings;
+    size_t            *gamma_ring_floats;
+
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
     taskset_t          mask_filter_taskset; // Threads for comb detect mask filter
@@ -97,6 +101,7 @@ struct hb_filter_private_s
     taskset_t          mask_dilate_taskset; // Threads for comb detect mask dilate
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
+                                        int segment,
                                         int segment_start, int segment_stop);
     void (*detect_combed_segment)(hb_filter_private_t *pv,
                                   int segment_start, int segment_stop);
@@ -997,7 +1002,8 @@ static void comb_detect_filter_work(void *thread_args_v)
 
     if (pv->mode & MODE_GAMMA)
     {
-        pv->detect_gamma_combed_segment(pv, segment_start, segment_stop);
+        pv->detect_gamma_combed_segment(pv, thread_args->arg.segment,
+                                        segment_start, segment_stop);
     }
     else
     {
@@ -1184,6 +1190,14 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
     pv->segment_height[1] = hb_image_height(init->pix_fmt, pv->segment_height[0], 1);
     pv->segment_height[2] = hb_image_height(init->pix_fmt, pv->segment_height[0], 2);
+
+    pv->gamma_rings = calloc(pv->cpu_count, sizeof(float *));
+    pv->gamma_ring_floats = calloc(pv->cpu_count, sizeof(size_t));
+    if (pv->gamma_rings == NULL || pv->gamma_ring_floats == NULL)
+    {
+        hb_error("comb_detect: calloc failed");
+        return -1;
+    }
 
     /* Allocate buffers to store comb masks. */
     pv->mask = hb_frame_buffer_init(AV_PIX_FMT_GRAY8,
@@ -1493,6 +1507,15 @@ static void comb_detect_close(hb_filter_object_t *filter)
     hb_buffer_close(&pv->mask_temp);
 
     free(pv->gamma_lut);
+    if (pv->gamma_rings != NULL)
+    {
+        for (int ii = 0; ii < pv->cpu_count; ii++)
+        {
+            free(pv->gamma_rings[ii]);
+        }
+        free(pv->gamma_rings);
+    }
+    free(pv->gamma_ring_floats);
     free(pv->block_score);
     free(pv);
     filter->private_data = NULL;

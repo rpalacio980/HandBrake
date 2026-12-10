@@ -166,6 +166,7 @@ static inline float *FUNC(gamma_ring_row)(float *ring, int n, int row, int base,
 }
 
 static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
+                                              int segment,
                                               int segment_start, int segment_stop)
 {
     // A mishmash of various comb detection tricks
@@ -225,7 +226,17 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     // prev/next are only used under if (mthresh > 0); LUT-gather on hit.
     const int fstride = (width + 3) & ~3;
     const int cur_base = segment_start - 2;
-    float *cur_ring = malloc(sizeof(float) * (size_t)fstride * 5);
+    // Per-segment ring kept across frames: each segment is always run by
+    // the same taskset worker, so no locking is needed.
+    const size_t ring_floats = (size_t)fstride * 5;
+    float *cur_ring = pv->gamma_rings[segment];
+    if (cur_ring == NULL || pv->gamma_ring_floats[segment] < ring_floats)
+    {
+        free(cur_ring);
+        cur_ring = malloc(sizeof(float) * ring_floats);
+        pv->gamma_rings[segment] = cur_ring;
+        pv->gamma_ring_floats[segment] = cur_ring != NULL ? ring_floats : 0;
+    }
     if (cur_ring == NULL)
     {
         return;
@@ -346,14 +357,14 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                    cur_basep + (size_t)fill_cur * stride_cur, lut, width, fstride);
         }
     }
-
-    free(cur_ring);
 }
 
 #else
 static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
+                                              int segment,
                                               int segment_start, int segment_stop)
 {
+    (void)segment;
     // A mishmash of various comb detection tricks
     // picked up from neuron2's Decomb plugin for
     // AviSynth and tritical's IsCombedT and
