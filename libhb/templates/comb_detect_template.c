@@ -261,13 +261,24 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         const pixel *prev = prev_base + (size_t)y * stride_prev;
         const pixel *next = next_base + (size_t)y * stride_next;
 
+        // Address all five ring rows from one moving pointer plus
+        // loop-invariant byte offsets.  Q-register loads only accept an
+        // unscaled (or x16) register offset, so indexing each row with the
+        // float index x made the compiler keep one induction variable per
+        // row; this form needs a single increment per iteration.
+        const uint8_t *gp = (const uint8_t *)gcur;
+        const ptrdiff_t off_up1   = (const uint8_t *)gcur_up1   - gp;
+        const ptrdiff_t off_up2   = (const uint8_t *)gcur_up2   - gp;
+        const ptrdiff_t off_down1 = (const uint8_t *)gcur_down1 - gp;
+        const ptrdiff_t off_down2 = (const uint8_t *)gcur_down2 - gp;
+
         for (int x = 0; x < width; x += 4)
         {
             uint32x4_t mask_vec = vdupq_n_u32(0);
 
-            float32x4_t cur_vec = vld1q_f32(gcur + x);
-            float32x4_t cur_up1_vec = vld1q_f32(gcur_up1 + x);
-            float32x4_t cur_down1_vec = vld1q_f32(gcur_down1 + x);
+            float32x4_t cur_vec = vld1q_f32((const float *)gp);
+            float32x4_t cur_up1_vec = vld1q_f32((const float *)(gp + off_up1));
+            float32x4_t cur_down1_vec = vld1q_f32((const float *)(gp + off_down1));
 
             float32x4_t up_diff1 = vsubq_f32(cur_vec, cur_up1_vec);
             float32x4_t down_diff1 = vsubq_f32(cur_vec, cur_down1_vec);
@@ -314,8 +325,8 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 uint32x4_t motion_check = vorrq_u32(motion, v_exhaustive_check);
                 motion_check = vcgtq_u32(motion_check, mask_vec);
 
-                float32x4_t cur_up2_vec = vld1q_f32(gcur_up2 + x);
-                float32x4_t cur_down2_vec = vld1q_f32(gcur_down2 + x);
+                float32x4_t cur_up2_vec = vld1q_f32((const float *)(gp + off_up2));
+                float32x4_t cur_down2_vec = vld1q_f32((const float *)(gp + off_down2));
 
                 // |up2 + 4*cur + down2 - 3*(up1+down1)|; *4 is exact so FMLA == mul+add
                 float32x4_t combing1 = vabdq_f32(
@@ -337,6 +348,7 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
             prev += 4;
             next += 4;
             mask += 4;
+            gp += 4 * sizeof(float);
         }
 
         const int fill_cur = y + 3;
