@@ -231,6 +231,43 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         return;
     }
 
+#if BIT_DEPTH == 8
+    // Lazy mode: a ring row is gamma-expanded per 16-column block only when
+    // the exact integer spatial test finds a candidate in that block.
+    const int lazy = pv->gamma_int_ok;
+#else
+    const int lazy = 0;
+#endif
+    const int nblocks = (fstride + 15) >> 4;
+    uint8_t *ring_valid = NULL;
+    if (lazy)
+    {
+        ring_valid = malloc((size_t)nblocks * 5);
+        if (ring_valid == NULL)
+        {
+            free(cur_ring);
+            return;
+        }
+        memset(ring_valid, 0, (size_t)nblocks * 5);
+    }
+#if BIT_DEPTH == 8
+    uint8x16x4_t lo_tab[4], hi_tab[4];
+    if (lazy)
+    {
+        for (int k = 0; k < 4; k++)
+        {
+            for (int j = 0; j < 4; j++)
+            {
+                lo_tab[k].val[j] = vld1q_u8(pv->gamma_lo + 64 * k + 16 * j);
+                hi_tab[k].val[j] = vld1q_u8(pv->gamma_hi + 64 * k + 16 * j);
+            }
+        }
+    }
+    const uint8x16_t v_64  = vdupq_n_u8(64);
+    const uint8x16_t v_128 = vdupq_n_u8(128);
+    const uint8x16_t v_192 = vdupq_n_u8(192);
+#endif
+
     const float *lut = pv->gamma_lut;
     const pixel *prev_base = (const pixel *)pv->ref[0]->plane[0].data;
     const pixel *cur_basep = (const pixel *)pv->ref[1]->plane[0].data;
@@ -240,7 +277,7 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     const int up_1_next   = -stride_next;
     const int down_1_next =  stride_next;
 
-    for (int i = 0; i < 5; i++)
+    for (int i = 0; i < 5 && !lazy; i++)
     {
         const int ry = cur_base + i;
         FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(cur_ring, 5, ry, cur_base, fstride),
@@ -249,8 +286,8 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
 
     for (int y = segment_start; y < segment_stop; y++)
     {
-        uint8_t *mask = &pv->mask->plane[0].data[y * mask_stride];
-        memset(mask, 0, mask_stride);
+        uint8_t *mask_row = &pv->mask->plane[0].data[y * mask_stride];
+        memset(mask_row, 0, mask_stride);
         uint32_t mask32[4];
 
         const float *gcur        = FUNC(gamma_ring_row)(cur_ring, 5, y,     cur_base, fstride);
@@ -258,11 +295,65 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         const float *gcur_up2    = FUNC(gamma_ring_row)(cur_ring, 5, y - 2, cur_base, fstride);
         const float *gcur_down1  = FUNC(gamma_ring_row)(cur_ring, 5, y + 1, cur_base, fstride);
         const float *gcur_down2  = FUNC(gamma_ring_row)(cur_ring, 5, y + 2, cur_base, fstride);
-        const pixel *prev = prev_base + (size_t)y * stride_prev;
-        const pixel *next = next_base + (size_t)y * stride_next;
+        const pixel *prev_row = prev_base + (size_t)y * stride_prev;
+        const pixel *next_row = next_base + (size_t)y * stride_next;
+#if BIT_DEPTH == 8
+        const pixel *cur_row  = cur_basep + (size_t)y * stride_cur;
+#endif
 
-        for (int x = 0; x < width; x += 4)
+        for (int x0 = 0; x0 < width; x0 += 16)
         {
+        const int x1 = (x0 + 16 < width) ? x0 + 16 : width;
+#if BIT_DEPTH == 8
+        if (lazy)
+        {
+            if (x0 + 16 <= width)
+            {
+                // Exact integer equivalent of the float spatial condition
+                // below; if no lane passes, no mask byte here can be set.
+                const uint8x16_t c = vld1q_u8(cur_row + x0);
+                const uint8x16_t u = vld1q_u8(cur_row - stride_cur + x0);
+                const uint8x16_t d = vld1q_u8(cur_row + stride_cur + x0);
+                uint8x16_t lo = vqtbl4q_u8(lo_tab[0], c);
+                lo = vqtbx4q_u8(lo, lo_tab[1], vsubq_u8(c, v_64));
+                lo = vqtbx4q_u8(lo, lo_tab[2], vsubq_u8(c, v_128));
+                lo = vqtbx4q_u8(lo, lo_tab[3], vsubq_u8(c, v_192));
+                uint8x16_t hi = vqtbl4q_u8(hi_tab[0], c);
+                hi = vqtbx4q_u8(hi, hi_tab[1], vsubq_u8(c, v_64));
+                hi = vqtbx4q_u8(hi, hi_tab[2], vsubq_u8(c, v_128));
+                hi = vqtbx4q_u8(hi, hi_tab[3], vsubq_u8(c, v_192));
+                const uint8x16_t bright = vandq_u8(vcltq_u8(u, lo), vcltq_u8(d, lo));
+                const uint8x16_t dark   = vandq_u8(vcgtq_u8(u, hi), vcgtq_u8(d, hi));
+                if (vmaxvq_u8(vorrq_u8(bright, dark)) == 0)
+                {
+                    continue;
+                }
+            }
+            // Make sure rows y-2..y+2 are expanded for this block.
+            const int b = x0 >> 4;
+            for (int k = -2; k <= 2; k++)
+            {
+                const int slot = (y + k - cur_base) % 5;
+                if (!ring_valid[slot * nblocks + b])
+                {
+                    float *dst = cur_ring + (size_t)slot * fstride;
+                    const pixel *src = cur_basep + (size_t)(y + k) * stride_cur;
+                    const int xe = (x0 + 16 < fstride) ? x0 + 16 : fstride;
+                    for (int x = x0; x < xe; x++)
+                    {
+                        dst[x] = x < width ? lut[src[x]] : 0.0f;
+                    }
+                    ring_valid[slot * nblocks + b] = 1;
+                }
+            }
+        }
+#endif
+
+        for (int x = x0; x < x1; x += 4)
+        {
+            const pixel *prev = prev_row + x;
+            const pixel *next = next_row + x;
+            uint8_t *mask = mask_row + x;
             uint32x4_t mask_vec = vdupq_n_u32(0);
 
             float32x4_t cur_vec = vld1q_f32(gcur + x);
@@ -334,19 +425,26 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 mask[2] = mask32[2];
                 mask[3] = mask32[3];
             }
-            prev += 4;
-            next += 4;
-            mask += 4;
+        }
         }
 
         const int fill_cur = y + 3;
         if (fill_cur <= segment_stop + 1)
         {
-            FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(cur_ring, 5, fill_cur, cur_base, fstride),
-                                   cur_basep + (size_t)fill_cur * stride_cur, lut, width, fstride);
+            if (lazy)
+            {
+                const int slot = (fill_cur - cur_base) % 5;
+                memset(ring_valid + (size_t)slot * nblocks, 0, nblocks);
+            }
+            else
+            {
+                FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(cur_ring, 5, fill_cur, cur_base, fstride),
+                                       cur_basep + (size_t)fill_cur * stride_cur, lut, width, fstride);
+            }
         }
     }
 
+    free(ring_valid);
     free(cur_ring);
 }
 

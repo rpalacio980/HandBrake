@@ -73,6 +73,12 @@ struct hb_filter_private_s
     int                comb32detect_min;
     int                comb32detect_max;
     float             *gamma_lut;
+    // 8-bit only: exact integer form of the gamma spatial test.
+    // lut[c] - lut[u] >  athresh  <=>  u < gamma_lo[c]
+    // lut[c] - lut[u] < -athresh  <=>  u > gamma_hi[c]
+    uint8_t            gamma_lo[256];
+    uint8_t            gamma_hi[256];
+    int                gamma_int_ok;
 
     int                comb_detect_ready;
     int                force_exaustive_check;
@@ -1081,6 +1087,50 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+// Derive per-pixel integer thresholds equivalent to the single-precision
+// gamma spatial comparisons, and verify them against every (c, u) pair.
+static void build_gamma_int_tables(hb_filter_private_t *pv)
+{
+    pv->gamma_int_ok = 0;
+
+    const float athresh     = pv->gamma_spatial_threshold;
+    const float athresh_neg = -athresh;
+    if (pv->depth != 8 || !(athresh > 0))
+    {
+        return;
+    }
+
+    const float *lut = pv->gamma_lut;
+    for (int c = 0; c < 256; c++)
+    {
+        int lo = 0;
+        while (lo < 256 && (float)(lut[c] - lut[lo]) > athresh)
+        {
+            lo++;
+        }
+        int hi = 255;
+        while (hi >= 0 && (float)(lut[c] - lut[hi]) < athresh_neg)
+        {
+            hi--;
+        }
+        if (lo > 255 || hi < 0)
+        {
+            return;
+        }
+        for (int u = 0; u < 256; u++)
+        {
+            const float diff = lut[c] - lut[u];
+            if ((diff > athresh) != (u < lo) || (diff < athresh_neg) != (u > hi))
+            {
+                return;
+            }
+        }
+        pv->gamma_lo[c] = lo;
+        pv->gamma_hi[c] = hi;
+    }
+    pv->gamma_int_ok = 1;
+}
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1160,6 +1210,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->gamma_spatial_threshold6  = 6 * pv->gamma_spatial_threshold;
     pv->spatial_threshold_squared = pv->spatial_threshold * pv->spatial_threshold;
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
+    build_gamma_int_tables(pv);
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;
     pv->comb32detect_max = pv->depth >= 8 ? 15 << (pv->depth - 8) : 15;
 
