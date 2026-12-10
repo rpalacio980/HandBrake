@@ -192,6 +192,13 @@ static int crop_scale_init(hb_filter_object_t * filter, hb_filter_init_t * init)
                 hb_dict_set_int(avsettings, "out_range", color_range);
             }
             hb_dict_set_string(avsettings, "flags", "lanczos+accurate_rnd");
+#if defined(__aarch64__) && defined(_WIN32)
+            // swscale slices are output-identical for any thread count, but
+            // each slice re-runs the horizontal filter for its vertical-filter
+            // margin and costs a worker wake/join per frame. The encoder
+            // already saturates every core, so use a few larger slices.
+            hb_dict_set_int(avsettings, "threads", MIN(hb_get_cpu_count(), 4));
+#endif
             hb_dict_set(avfilter, "scale", avsettings);
         }
     }
