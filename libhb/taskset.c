@@ -117,8 +117,11 @@ taskset_cycle( taskset_t *ts )
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
-        hb_cond_signal( thread->begin_cond );
         hb_unlock( thread->lock );
+        // Signal after unlocking so the woken worker does not immediately
+        // block on the mutex we still hold.  The predicate is set under
+        // the lock and waiters re-check it, so no wakeup can be lost.
+        hb_cond_signal( thread->begin_cond );
     }
 
     /*
@@ -168,8 +171,8 @@ taskset_thread_complete( taskset_thread_t *thread )
 {
     hb_lock( thread->lock );
     thread->complete = 1;
-    hb_cond_signal( thread->complete_cond );
     hb_unlock( thread->lock );
+    hb_cond_signal( thread->complete_cond );
 }
 
 static void
