@@ -45,6 +45,12 @@ static void filter_loop( void * );
 #define FIFO_SMALL_WAKE 15
 #define FIFO_MINI 4
 #define FIFO_MINI_WAKE 3
+// Video filter chain: deeper, and producers are woken at half full rather
+// than when a single frame remains, so per-frame latency spikes in one
+// stage (e.g. comb detect waiting on its worker threads) are absorbed
+// before they starve the next stage and ultimately the encoder.
+#define FIFO_VIDEO_FILTER 8
+#define FIFO_VIDEO_FILTER_WAKE 4
 
 /**
  * Allocates work object and launches work thread with work_func.
@@ -2210,7 +2216,7 @@ static void do_job(hb_job_t *job)
                 if (!filter->skip)
                 {
                     filter->fifo_in = fifo_in;
-                    filter->fifo_out = hb_fifo_init(FIFO_MINI, FIFO_MINI_WAKE);
+                    filter->fifo_out = hb_fifo_init(FIFO_VIDEO_FILTER, FIFO_VIDEO_FILTER_WAKE);
                     fifo_in = filter->fifo_out;
                 }
             }
