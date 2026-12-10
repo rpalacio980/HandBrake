@@ -30,6 +30,11 @@ typedef struct hb_taskset_s {
     uint8_t          * task_threads_args;
     int                task_thread_started;
     taskset_thread_t * task_threads;
+    // Cycle start: one generation bump + broadcast releases all workers.
+    hb_lock_t        * start_lock;
+    hb_cond_t        * start_cond;
+    int                generation;
+    int                stop_all;
 } taskset_t;
 
 typedef struct hb_taskset_thread_arg_s {

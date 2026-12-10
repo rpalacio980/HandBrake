@@ -24,6 +24,11 @@ taskset_init( taskset_t *ts, const char *descr, int thread_count, size_t arg_siz
     ts->thread_count = thread_count;
     ts->task_descr = descr;
 
+    ts->start_lock = hb_lock_init();
+    ts->start_cond = hb_cond_init();
+    if (ts->start_lock == NULL || ts->start_cond == NULL)
+        goto fail;
+
     ts->arg_size = arg_size;
 
     if( arg_size != 0 )
@@ -85,6 +90,10 @@ fail:
             free( ts->task_threads_args );
             /* FALL THROUGH */
         case 0:
+            if (ts->start_cond != NULL)
+                hb_cond_close( &ts->start_cond );
+            if (ts->start_lock != NULL)
+                hb_lock_close( &ts->start_lock );
             break;
     }
     return (0);
@@ -111,15 +120,16 @@ taskset_cycle( taskset_t *ts )
     }
 
     /*
-     * Signal all threads that their work is available.
+     * Signal all threads that their work is available.  A single
+     * generation bump and broadcast replaces one lock/signal/unlock
+     * round trip per worker on the cycling thread.  Every worker has
+     * consumed the previous generation, because the previous cycle
+     * waited for all of them to complete.
      */
-    for (i = 0; i < ts->thread_count; i++) {
-        taskset_thread_t *thread = taskset_thread( ts, i );
-        hb_lock( thread->lock );
-        thread->begin = 1;
-        hb_cond_signal( thread->begin_cond );
-        hb_unlock( thread->lock );
-    }
+    hb_lock( ts->start_lock );
+    ts->generation++;
+    hb_cond_broadcast( ts->start_cond );
+    hb_unlock( ts->start_lock );
 
     /*
      * Wait until all threads have completed.  Note that we must
@@ -139,23 +149,24 @@ taskset_cycle( taskset_t *ts )
 }
 
 /*
- * Block current thread until work is available for it.
+ * Block current thread until work is available for it (a new generation)
+ * or the taskset is stopping.  Returns nonzero if the thread should stop.
  */
-static void
-taskset_thread_wait4start( taskset_thread_t *thread )
+static int
+taskset_thread_wait4start( taskset_t *ts, int *seen_generation )
 {
-    hb_lock( thread->lock );
-    while ( !thread->begin )
-    {
-        hb_cond_wait( thread->begin_cond, thread->lock );
-    }
+    int stop;
 
-    /*
-     * We've been released for one run.  Insure we block the next
-     * time through the loop.
-     */
-    thread->begin = 0;
-    hb_unlock( thread->lock );
+    hb_lock( ts->start_lock );
+    while ( ts->generation == *seen_generation && !ts->stop_all )
+    {
+        hb_cond_wait( ts->start_cond, ts->start_lock );
+    }
+    *seen_generation = ts->generation;
+    stop = ts->stop_all;
+    hb_unlock( ts->start_lock );
+
+    return stop;
 }
 
 /*
@@ -178,15 +189,16 @@ taskset_thread_f( void *thread_args_v )
     taskset_thread_arg_t *thread_args = thread_args_v;
     int segment = thread_args->segment;
     taskset_thread_t *thread = taskset_thread( thread_args->taskset, segment );
+    // Threads are created by the first taskset_cycle() before it bumps
+    // the generation from 0, so starting from 0 never misses a cycle.
+    int seen_generation = 0;
 
     while (1)
     {
         /*
          * Wait here until there is work to do.
          */
-        taskset_thread_wait4start( thread );
-
-        if( thread->stop )
+        if( taskset_thread_wait4start( thread_args->taskset, &seen_generation ) )
         {
             /*
              * No more work to do, exit this thread.
@@ -219,13 +231,15 @@ taskset_fini( taskset_t *ts )
         /*
          * Tell each thread to stop, and then cleanup.
          */
+        hb_lock( ts->start_lock );
+        ts->stop_all = 1;
+        hb_cond_broadcast( ts->start_cond );
+        hb_unlock( ts->start_lock );
+
         for ( i = 0; i < ts->thread_count; i++ )
         {
             taskset_thread_t *thread = taskset_thread( ts, i );
             hb_lock( thread->lock );
-            thread->begin = 1;
-            thread->stop = 1;
-            hb_cond_signal( thread->begin_cond );
             while ( !thread->complete ) {
                 hb_cond_wait( thread->complete_cond, thread->lock );
             }
@@ -256,4 +270,7 @@ taskset_fini( taskset_t *ts )
 
     if( ts->task_threads_args != NULL )
         free( ts->task_threads_args );
+
+    hb_cond_close( &ts->start_cond );
+    hb_lock_close( &ts->start_lock );
 }
