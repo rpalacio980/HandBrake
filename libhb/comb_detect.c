@@ -84,6 +84,11 @@ struct hb_filter_private_s
     hb_buffer_t       *mask;
     hb_buffer_t       *mask_filtered;
     hb_buffer_t       *mask_temp;
+    // Per-row flags: 0 means the row's pass-written columns are known to
+    // be all zero in mask_temp / mask_filtered (erode-dilate fast path)
+    int                skip_zero_rows;
+    uint8_t           *temp_row_nz;
+    uint8_t           *filt_row_nz;
     int                mask_box_x;
     int                mask_box_y;
 
@@ -456,6 +461,34 @@ static void check_combing_mask(hb_filter_private_t *pv, int segment, int start, 
 #endif
 
 #if defined(__aarch64__)
+// Returns nonzero if any of the n bytes at p is nonzero
+static inline int mask_row_nonzero(const uint8_t *p, int n)
+{
+    uint8x16_t acc = vdupq_n_u8(0);
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+    {
+        acc = vorrq_u8(acc, vld1q_u8(p + i));
+    }
+    int any = vmaxvq_u8(acc);
+    for (; i < n; i++)
+    {
+        any |= p[i];
+    }
+    return any != 0;
+}
+
+// Zero the columns a mask pass writes for row y (dst points at the
+// pass's row base, which is offset by one column), unless already zero
+static inline void mask_row_set_zero(uint8_t *row_nz, int y, uint8_t *dst, int width)
+{
+    if (row_nz[y])
+    {
+        memset(&dst[1], 0, width - 2);
+        row_nz[y] = 0;
+    }
+}
+
 static void mask_dilate_work(void *thread_args_v)
 {
     comb_detect_thread_arg_t *thread_args = thread_args_v;
@@ -501,11 +534,22 @@ static void mask_dilate_work(void *thread_args_v)
     uint8_t *curn = &pv->mask_filtered->plane[0].data[n * stride + 1];
     uint8_t *dst = &pv->mask_temp->plane[0].data[c * stride + 1];
 
+    const int skip_rows = pv->skip_zero_rows;
+    const uint8_t *filt_nz = pv->filt_row_nz;
+    uint8_t *temp_nz = pv->temp_row_nz;
+
     uint8x8_t threshold = vdup_n_u8(dilation_threshold);
     uint8x8_t zero_vector = vdup_n_u8(0);
     uint8x8_t result_if_nonzero = vdup_n_u8(1);
-    for (int yy = start; yy < stop; yy++)
+    for (int yy = start; yy < stop;
+         yy++, curp += stride, cur += stride, curn += stride, dst += stride)
     {
+        // Output is all zero when all three input rows are zero
+        if (skip_rows && !(filt_nz[yy - 1] | filt_nz[yy] | filt_nz[yy + 1]))
+        {
+            mask_row_set_zero(temp_nz, yy, dst, width);
+            continue;
+        }
         int xx = 1;
         for (; xx < width - 8; xx += 8)
         {
@@ -547,10 +591,10 @@ static void mask_dilate_work(void *thread_args_v)
 
             dst[xx] = count >= dilation_threshold;
         }
-        curp += stride;
-        cur += stride;
-        curn += stride;
-        dst += stride;
+        if (skip_rows)
+        {
+            temp_nz[yy] = mask_row_nonzero(&dst[1], width - 2);
+        }
     }
 }
 #else
@@ -669,12 +713,23 @@ static void mask_erode_work(void *thread_args_v)
     const uint8_t *curn = &pv->mask_temp->plane[0].data[n * stride + 1];
     uint8_t *dst = &pv->mask_filtered->plane[0].data[c * stride + 1];
 
+    const int skip_rows = pv->skip_zero_rows;
+    const uint8_t *temp_nz = pv->temp_row_nz;
+    uint8_t *filt_nz = pv->filt_row_nz;
+
     uint8x8_t threshold = vdup_n_u8(erosion_threshold);
     uint8x8_t result_if_zero = vdup_n_u8(0);
     uint8x8_t conv_vector = vdup_n_u8(1);
 
-    for (int yy = start; yy < stop; yy++)
+    for (int yy = start; yy < stop;
+         yy++, curp += stride, cur += stride, curn += stride, dst += stride)
     {
+        // Output is all zero when the center input row is zero
+        if (skip_rows && !temp_nz[yy])
+        {
+            mask_row_set_zero(filt_nz, yy, dst, width);
+            continue;
+        }
         int xx = 1;
         for (; xx < width - 8; xx += 8)
         {
@@ -717,10 +772,10 @@ static void mask_erode_work(void *thread_args_v)
 
             dst[xx] = count >= erosion_threshold;
         }
-        curp += stride;
-        cur += stride;
-        curn += stride;
-        dst += stride;
+        if (skip_rows)
+        {
+            filt_nz[yy] = mask_row_nonzero(&dst[1], width - 2);
+        }
     }
 }
 #else
@@ -890,6 +945,10 @@ static void mask_filter_work(void *thread_args_v)
                 const int v_count = curp[xx] & cur[xx] & curn[xx];
 
                 dst[xx] = h_count & v_count;
+            }
+            if (pv->skip_zero_rows)
+            {
+                pv->temp_row_nz[yy] = mask_row_nonzero(&dst[1], width - 2);
             }
             curp += stride;
             cur += stride;
@@ -1196,6 +1255,18 @@ static int comb_detect_init(hb_filter_object_t *filter,
     memset(pv->mask_filtered->data, 0, pv->mask_filtered->size);
     memset(pv->mask_temp->data, 0, pv->mask_temp->size);
 
+#if defined(__aarch64__)
+    // Rows untouched by the mask passes stay zero only when nothing else
+    // writes into the mask buffers (MODE_MASK / MODE_COMPOSITE draw boxes)
+    if ((pv->mode & MODE_FILTER) && pv->filter_mode == FILTER_ERODE_DILATE &&
+        !(pv->mode & (MODE_MASK | MODE_COMPOSITE)) && init->geometry.width > 2)
+    {
+        pv->temp_row_nz = calloc(init->geometry.height, 1);
+        pv->filt_row_nz = calloc(init->geometry.height, 1);
+        pv->skip_zero_rows = pv->temp_row_nz != NULL && pv->filt_row_nz != NULL;
+    }
+#endif
+
     // Set the functions for the current bit depth
     switch (pv->depth)
     {
@@ -1494,6 +1565,8 @@ static void comb_detect_close(hb_filter_object_t *filter)
 
     free(pv->gamma_lut);
     free(pv->block_score);
+    free(pv->temp_row_nz);
+    free(pv->filt_row_nz);
     free(pv);
     filter->private_data = NULL;
 }
