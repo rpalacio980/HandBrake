@@ -111,9 +111,13 @@ taskset_cycle( taskset_t *ts )
     }
 
     /*
-     * Signal all threads that their work is available.
+     * Signal all but the last thread that their work is available.
+     * The calling thread runs the last segment itself rather than
+     * handing it off and sleeping; segments are independent, so the
+     * result does not depend on which thread executes them.
      */
-    for (i = 0; i < ts->thread_count; i++) {
+    const int last = ts->thread_count - 1;
+    for (i = 0; i < last; i++) {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
         thread->begin = 1;
@@ -121,12 +125,17 @@ taskset_cycle( taskset_t *ts )
         hb_unlock( thread->lock );
     }
 
+    if (last >= 0)
+    {
+        ts->work_func( taskset_thread_args( ts, last ) );
+    }
+
     /*
      * Wait until all threads have completed.  Note that we must
      * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)
      * may unblock prematurely.
      */
-    for ( i = 0; i < ts->thread_count; i++ )
+    for ( i = 0; i < last; i++ )
     {
         taskset_thread_t *thread = taskset_thread( ts, i );
         hb_lock( thread->lock );
