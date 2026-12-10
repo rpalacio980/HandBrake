@@ -41,6 +41,8 @@ typedef struct comb_detect_thread_arg_s
     hb_filter_private_t *pv;
     int segment_start[3];
     int segment_height[3];
+    uint8_t *scratch;      // per-thread rolling filter rows (fused filter+erode)
+    int scratch_stride;
 } comb_detect_thread_arg_t;
 
 struct hb_filter_private_s
@@ -89,6 +91,8 @@ struct hb_filter_private_s
 
     int                cpu_count;
     int                segment_height[3];
+    int                fuse_filter_erode;  // scratch rows available
+    int                erode_with_filter;  // next erode cycle also filters
 
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
@@ -967,6 +971,107 @@ static void mask_filter_work(void *thread_args_v)
 }
 #endif
 
+// Erode-dilate mode filter of one row: dst and the source rows point one
+// column into their rows, exactly as in mask_filter_work.
+static void mask_filter_ed_row(uint8_t *restrict dst, const uint8_t *restrict curp,
+                               const uint8_t *restrict cur, const uint8_t *restrict curn,
+                               const int width)
+{
+    for (int xx = 1; xx < width - 1; xx++)
+    {
+        const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
+        const int v_count = curp[xx] & cur[xx] & curn[xx];
+        dst[xx] = h_count & v_count;
+    }
+}
+
+// One row of mask_erode_work, same pointer convention.
+static void mask_erode_row(uint8_t *restrict dst, const uint8_t *restrict curp,
+                           const uint8_t *restrict cur, const uint8_t *restrict curn,
+                           const int width)
+{
+    const int erosion_threshold = 2;
+    for (int xx = 1; xx < width - 1; xx++)
+    {
+        const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
+                          cur [xx-1] +            cur [xx+1] +
+                          curn[xx-1] + curn[xx] + curn[xx+1];
+        dst[xx] = cur[xx] ? (count >= erosion_threshold) : 0;
+    }
+}
+
+/*
+ * mask_filter_work (erode-dilate mode) fused into the first erode pass.
+ * Filter rows are produced into a private 3-row ring instead of mask_temp,
+ * computing the one halo row on each side from pv->mask, which is complete
+ * once detection has finished. Cells the filter pass never writes in
+ * mask_temp (rows 0 and height-1, columns 0-1, right padding) are always
+ * zero there, and are kept zero in the ring, so the eroded output written
+ * to mask_filtered is identical.
+ */
+static void mask_filter_erode_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+
+    const int segment_start = thread_args->segment_start[0];
+    const int segment_stop = segment_start + thread_args->segment_height[0];
+
+    const int width  = pv->mask->plane[0].width;
+    const int height = pv->mask->plane[0].height;
+    const int stride = pv->mask->plane[0].stride;
+
+    const int start = segment_start == 0 ? 1 : segment_start;
+    const int stop  = segment_stop == height ? height - 1 : segment_stop;
+
+    const uint8_t *src = pv->mask->plane[0].data;
+    uint8_t *ring = thread_args->scratch;
+    const int rs = thread_args->scratch_stride;
+
+    if (start >= stop)
+    {
+        return;
+    }
+
+    for (int r = start - 1; r <= stop; r++)
+    {
+        uint8_t *row = ring + (size_t)(r % 3) * rs;
+        if (r < 1 || r >= height - 1)
+        {
+            memset(row + 2, 0, width - 2);
+        }
+        else
+        {
+            mask_filter_ed_row(row + 1,
+                               src + (size_t)(r - 1) * stride + 1,
+                               src + (size_t)r * stride + 1,
+                               src + (size_t)(r + 1) * stride + 1, width);
+        }
+
+        const int yy = r - 1;
+        if (yy >= start)
+        {
+            mask_erode_row(&pv->mask_filtered->plane[0].data[(size_t)yy * stride + 1],
+                           ring + (size_t)((yy - 1) % 3) * rs + 1,
+                           ring + (size_t)(yy % 3) * rs + 1,
+                           ring + (size_t)(r % 3) * rs + 1, width);
+        }
+    }
+}
+
+static void mask_erode_dispatch(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    if (thread_args->pv->erode_with_filter)
+    {
+        mask_filter_erode_work(thread_args_v);
+    }
+    else
+    {
+        mask_erode_work(thread_args_v);
+    }
+}
+
 static void comb_detect_check_work(void *thread_args_v)
 {
     comb_detect_thread_arg_t *thread_args = thread_args_v;
@@ -1059,12 +1164,23 @@ static int comb_segmenter(hb_filter_private_t *pv)
 
     if (pv->mode & MODE_FILTER)
     {
-        taskset_cycle(&pv->mask_filter_taskset);
-        if (pv->filter_mode == FILTER_ERODE_DILATE)
+        if (pv->filter_mode == FILTER_ERODE_DILATE && pv->fuse_filter_erode)
         {
+            pv->erode_with_filter = 1;
             taskset_cycle(&pv->mask_erode_taskset);
+            pv->erode_with_filter = 0;
             taskset_cycle(&pv->mask_dilate_taskset);
             taskset_cycle(&pv->mask_erode_taskset);
+        }
+        else
+        {
+            taskset_cycle(&pv->mask_filter_taskset);
+            if (pv->filter_mode == FILTER_ERODE_DILATE)
+            {
+                taskset_cycle(&pv->mask_erode_taskset);
+                taskset_cycle(&pv->mask_dilate_taskset);
+                taskset_cycle(&pv->mask_erode_taskset);
+            }
         }
     }
     reset_combing_results(pv);
@@ -1363,7 +1479,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
             if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_erode_work) == 0)
+                             sizeof(comb_detect_thread_arg_t), mask_erode_dispatch) == 0)
             {
                 hb_error("mask erode could not initialize taskset");
                 return -1;
@@ -1409,6 +1525,25 @@ static int comb_detect_init(hb_filter_object_t *filter,
             {
                 hb_error("mask dilate could not initialize taskset");
                 return -1;
+            }
+
+            // Private filter-row rings for the fused filter+erode pass.
+            // calloc keeps the never-written border cells zero.
+            if (init->geometry.width > 2)
+            {
+                const int scratch_stride = init->geometry.width + 32;
+                pv->fuse_filter_erode = 1;
+                for (int ii = 0; ii < pv->cpu_count; ii++)
+                {
+                    comb_detect_thread_arg_t *thread_args =
+                        taskset_thread_args(&pv->mask_erode_taskset, ii);
+                    thread_args->scratch_stride = scratch_stride;
+                    thread_args->scratch = calloc(3, scratch_stride);
+                    if (thread_args->scratch == NULL)
+                    {
+                        pv->fuse_filter_erode = 0;
+                    }
+                }
             }
 
             comb_detect_prev_thread_args = NULL;
@@ -1471,6 +1606,12 @@ static void comb_detect_close(hb_filter_object_t *filter)
         taskset_fini( &pv->mask_filter_taskset );
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
+            for (int ii = 0; ii < pv->mask_erode_taskset.thread_count; ii++)
+            {
+                comb_detect_thread_arg_t *thread_args =
+                    taskset_thread_args(&pv->mask_erode_taskset, ii);
+                free(thread_args->scratch);
+            }
             taskset_fini(&pv->mask_erode_taskset);
             taskset_fini(&pv->mask_dilate_taskset);
         }
