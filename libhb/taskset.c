@@ -11,6 +11,10 @@
 #include "handbrake/ports.h"
 #include "handbrake/taskset.h"
 
+#ifdef SYS_MINGW
+#include <windows.h>
+#endif
+
 static void taskset_thread_f( void *thread_args_v );
 
 int
@@ -178,6 +182,18 @@ taskset_thread_f( void *thread_args_v )
     taskset_thread_arg_t *thread_args = thread_args_v;
     int segment = thread_args->segment;
     taskset_thread_t *thread = taskset_thread( thread_args->taskset, segment );
+
+#ifdef SYS_MINGW
+    /*
+     * Taskset workers run short bursts that the owning filter thread waits
+     * on as a barrier. hb_thread_init() does not apply priorities on
+     * Windows, so with every core busy with encoder threads a woken worker
+     * can sit ready for a full scheduler quantum, stalling the whole filter
+     * stage. Slightly raising worker priority lets them run as soon as
+     * they are signalled; the amount of work is unchanged.
+     */
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
 
     while (1)
     {
