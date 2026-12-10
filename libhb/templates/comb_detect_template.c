@@ -263,6 +263,33 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
 
         for (int x = 0; x < width; x += 4)
         {
+            // Test the spatial condition for 8 pixels with a single
+            // horizontal reduction and branch; when neither 4-pixel group
+            // passes, nothing below would run for them, so skip both.
+            if ((x & 7) == 0 && x + 8 <= width)
+            {
+                const float32x4_t c0 = vld1q_f32(gcur + x);
+                const float32x4_t c1 = vld1q_f32(gcur + x + 4);
+                const float32x4_t u0 = vsubq_f32(c0, vld1q_f32(gcur_up1 + x));
+                const float32x4_t u1 = vsubq_f32(c1, vld1q_f32(gcur_up1 + x + 4));
+                const float32x4_t d0 = vsubq_f32(c0, vld1q_f32(gcur_down1 + x));
+                const float32x4_t d1 = vsubq_f32(c1, vld1q_f32(gcur_down1 + x + 4));
+                const uint32x4_t cond0 = vorrq_u32(
+                    vcgtq_f32(vminq_f32(u0, d0), v_athresh),
+                    vcltq_f32(vmaxq_f32(u0, d0), v_athresh_neg));
+                const uint32x4_t cond1 = vorrq_u32(
+                    vcgtq_f32(vminq_f32(u1, d1), v_athresh),
+                    vcltq_f32(vmaxq_f32(u1, d1), v_athresh_neg));
+                if (vmaxvq_u32(vorrq_u32(cond0, cond1)) == 0)
+                {
+                    prev += 8;
+                    next += 8;
+                    mask += 8;
+                    x += 4;
+                    continue;
+                }
+            }
+
             uint32x4_t mask_vec = vdupq_n_u32(0);
 
             float32x4_t cur_vec = vld1q_f32(gcur + x);
