@@ -221,30 +221,42 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         return;
     }
 
-    // Sliding gamma rows for cur only (always path: y-2..y+2).
-    // prev/next are only used under if (mthresh > 0); LUT-gather on hit.
+    // Sliding gamma rows: cur y-2..y+2, and (when the motion test is
+    // enabled) prev/next y-1..y+1.  The prev/next rings replace 24 scalar
+    // LUT gathers per spatial-condition hit with 6 vector loads of the
+    // same lut[] values; each prev/next row is expanded exactly once.
     const int fstride = (width + 3) & ~3;
     const int cur_base = segment_start - 2;
-    float *cur_ring = malloc(sizeof(float) * (size_t)fstride * 5);
+    const int pn_base  = segment_start - 1;
+    float *cur_ring = malloc(sizeof(float) * (size_t)fstride * (5 + 3 + 3));
     if (cur_ring == NULL)
     {
         return;
     }
+    float *prev_ring = cur_ring  + (size_t)fstride * 5;
+    float *next_ring = prev_ring + (size_t)fstride * 3;
 
     const float *lut = pv->gamma_lut;
     const pixel *prev_base = (const pixel *)pv->ref[0]->plane[0].data;
     const pixel *cur_basep = (const pixel *)pv->ref[1]->plane[0].data;
     const pixel *next_base = (const pixel *)pv->ref[2]->plane[0].data;
-    const int up_1_prev   = -stride_prev;
-    const int down_1_prev =  stride_prev;
-    const int up_1_next   = -stride_next;
-    const int down_1_next =  stride_next;
 
     for (int i = 0; i < 5; i++)
     {
         const int ry = cur_base + i;
         FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(cur_ring, 5, ry, cur_base, fstride),
                                cur_basep + (size_t)ry * stride_cur, lut, width, fstride);
+    }
+    if (mthresh > 0)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            const int ry = pn_base + i;
+            FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(prev_ring, 3, ry, pn_base, fstride),
+                                   prev_base + (size_t)ry * stride_prev, lut, width, fstride);
+            FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(next_ring, 3, ry, pn_base, fstride),
+                                   next_base + (size_t)ry * stride_next, lut, width, fstride);
+        }
     }
 
     for (int y = segment_start; y < segment_stop; y++)
@@ -258,8 +270,12 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         const float *gcur_up2    = FUNC(gamma_ring_row)(cur_ring, 5, y - 2, cur_base, fstride);
         const float *gcur_down1  = FUNC(gamma_ring_row)(cur_ring, 5, y + 1, cur_base, fstride);
         const float *gcur_down2  = FUNC(gamma_ring_row)(cur_ring, 5, y + 2, cur_base, fstride);
-        const pixel *prev = prev_base + (size_t)y * stride_prev;
-        const pixel *next = next_base + (size_t)y * stride_next;
+        const float *gprev       = FUNC(gamma_ring_row)(prev_ring, 3, y,     pn_base, fstride);
+        const float *gprev_up1   = FUNC(gamma_ring_row)(prev_ring, 3, y - 1, pn_base, fstride);
+        const float *gprev_down1 = FUNC(gamma_ring_row)(prev_ring, 3, y + 1, pn_base, fstride);
+        const float *gnext       = FUNC(gamma_ring_row)(next_ring, 3, y,     pn_base, fstride);
+        const float *gnext_up1   = FUNC(gamma_ring_row)(next_ring, 3, y - 1, pn_base, fstride);
+        const float *gnext_down1 = FUNC(gamma_ring_row)(next_ring, 3, y + 1, pn_base, fstride);
 
         for (int x = 0; x < width; x += 4)
         {
@@ -283,22 +299,18 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 uint32x4_t motion1 = vdupq_n_u32(0);
                 if (mthresh > 0)
                 {
-                    float32x4_t prev_vec = {lut[prev[0]], lut[prev[1]], lut[prev[2]], lut[prev[3]]};
-                    float32x4_t next_vec = {lut[next[0]], lut[next[1]], lut[next[2]], lut[next[3]]};
-                    float32x4_t next_up_1_vec =  {lut[next[up_1_next + 0]], lut[next[up_1_next + 1]],
-                                                  lut[next[up_1_next + 2]], lut[next[up_1_next + 3]]};
-                    float32x4_t next_down_1_vec =  {lut[next[down_1_next + 0]], lut[next[down_1_next + 1]],
-                                                    lut[next[down_1_next + 2]], lut[next[down_1_next + 3]]};
+                    float32x4_t prev_vec = vld1q_f32(gprev + x);
+                    float32x4_t next_vec = vld1q_f32(gnext + x);
+                    float32x4_t next_up_1_vec = vld1q_f32(gnext_up1 + x);
+                    float32x4_t next_down_1_vec = vld1q_f32(gnext_down1 + x);
                     float32x4_t abs_diff1 = vabdq_f32(prev_vec, cur_vec);
                     float32x4_t abs_diff2 = vabdq_f32(cur_up1_vec, next_up_1_vec);
                     float32x4_t abs_diff3 = vabdq_f32(cur_down1_vec, next_down_1_vec);
 
                     motion = vcgtq_f32(vminq_f32(vminq_f32(abs_diff1, abs_diff2), abs_diff3), v_mthresh);
 
-                    float32x4_t prev_up_1_vec =  {lut[prev[up_1_prev + 0]], lut[prev[up_1_prev + 1]],
-                                                  lut[prev[up_1_prev + 2]], lut[prev[up_1_prev + 3]]};
-                    float32x4_t prev_down_1_vec =  {lut[prev[down_1_prev + 0]], lut[prev[down_1_prev + 1]],
-                                                    lut[prev[down_1_prev + 2]], lut[prev[down_1_prev + 3]]};
+                    float32x4_t prev_up_1_vec = vld1q_f32(gprev_up1 + x);
+                    float32x4_t prev_down_1_vec = vld1q_f32(gprev_down1 + x);
                     float32x4_t abs_diff4 = vabdq_f32(next_vec, cur_vec);
                     float32x4_t abs_diff5 = vabdq_f32(prev_up_1_vec, cur_up1_vec);
                     float32x4_t abs_diff6 = vabdq_f32(prev_down_1_vec, cur_down1_vec);
@@ -334,8 +346,6 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                 mask[2] = mask32[2];
                 mask[3] = mask32[3];
             }
-            prev += 4;
-            next += 4;
             mask += 4;
         }
 
@@ -344,6 +354,14 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         {
             FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(cur_ring, 5, fill_cur, cur_base, fstride),
                                    cur_basep + (size_t)fill_cur * stride_cur, lut, width, fstride);
+        }
+        const int fill_pn = y + 2;
+        if (mthresh > 0 && fill_pn <= segment_stop)
+        {
+            FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(prev_ring, 3, fill_pn, pn_base, fstride),
+                                   prev_base + (size_t)fill_pn * stride_prev, lut, width, fstride);
+            FUNC(gamma_expand_row)(FUNC(gamma_ring_row)(next_ring, 3, fill_pn, pn_base, fstride),
+                                   next_base + (size_t)fill_pn * stride_next, lut, width, fstride);
         }
     }
 
