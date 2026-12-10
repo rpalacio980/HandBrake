@@ -87,6 +87,11 @@ struct hb_filter_private_s
     int                mask_box_x;
     int                mask_box_y;
 
+    // Fused erode/dilate/erode: per-segment 6-row scratch (3 erode + 3 dilate)
+    int                ede_fused;
+    size_t             ede_row_bytes;
+    uint8_t           *ede_scratch;
+
     int                cpu_count;
     int                segment_height[3];
 
@@ -793,6 +798,190 @@ static void mask_erode_work(void *thread_args_v)
 }
 #endif
 
+// Single-row erode/dilate kernels, identical per-pixel logic to the row
+// loops of mask_erode_work / mask_dilate_work. Pointers are row base + 1.
+static inline void mask_erode_row(uint8_t *dst, const uint8_t *curp,
+                                  const uint8_t *cur, const uint8_t *curn,
+                                  const int width)
+{
+    const int erosion_threshold = 2;
+    int xx = 1;
+#if defined (__aarch64__)
+    uint8x8_t threshold = vdup_n_u8(erosion_threshold);
+    uint8x8_t result_if_zero = vdup_n_u8(0);
+    uint8x8_t conv_vector = vdup_n_u8(1);
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
+        uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+
+        uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
+        uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
+        uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
+
+        uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
+        uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
+        uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
+        uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+
+        uint8x8_t result = vcge_u8(sum, threshold);
+        result = vand_u8(result, conv_vector);
+        uint8x8_t nonzero_mask = vceq_u8(cur_vec, result_if_zero);
+
+        result = vbsl_u8(nonzero_mask, result_if_zero, result);
+        vst1_u8(&dst[xx], result);
+    }
+#endif
+    for (; xx < width - 1; xx++)
+    {
+        if (cur[xx] == 0)
+        {
+            dst[xx] = 0;
+            continue;
+        }
+        const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
+                          cur [xx-1] +            cur [xx+1] +
+                          curn[xx-1] + curn[xx] + curn[xx+1];
+
+        dst[xx] = count >= erosion_threshold;
+    }
+}
+
+static inline void mask_dilate_row(uint8_t *dst, const uint8_t *curp,
+                                   const uint8_t *cur, const uint8_t *curn,
+                                   const int width)
+{
+    const int dilation_threshold = 4;
+    int xx = 1;
+#if defined (__aarch64__)
+    uint8x8_t threshold = vdup_n_u8(dilation_threshold);
+    uint8x8_t zero_vector = vdup_n_u8(0);
+    uint8x8_t result_if_nonzero = vdup_n_u8(1);
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
+        uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+
+        uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
+        uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
+        uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
+
+        uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
+        uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
+        uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
+        uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+
+        uint8x8_t result_8 = vcge_u8(sum, threshold);
+        uint8x8_t result = vand_u8(result_8, result_if_nonzero);
+        uint8x8_t nonzero_mask = vcgt_u8(cur_vec, zero_vector);
+
+        result = vbsl_u8(nonzero_mask, result_if_nonzero, result);
+        vst1_u8(&dst[xx], result);
+    }
+#endif
+    for (; xx < width - 1; xx++)
+    {
+        if (cur[xx])
+        {
+            dst[xx] = 1;
+            continue;
+        }
+        const int count = curp[xx-1] + curp[xx] + curp[xx+1] +
+                          cur[xx-1]  +            cur [xx+1] +
+                          curn[xx-1] + curn[xx] + curn[xx+1];
+
+        dst[xx] = count >= dilation_threshold;
+    }
+}
+
+// Fused erode -> dilate -> erode for one segment. Reads mask_temp (the
+// filter output) and writes only this segment's rows of mask_filtered.
+// The intermediate erode and dilate rows are produced on demand into
+// three-row rolling buffers private to the segment (columns 0-1 and the
+// padding stay zero there, like the never-written cells of the shared
+// masks; rows outside 1..height-2 are all-zero, like the shared border
+// rows), so the result is identical to the three separate passes.
+static void mask_erode_dilate_erode_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+
+    const int segment = thread_args->arg.segment;
+    const int segment_start = thread_args->segment_start[0];
+    const int segment_stop = segment_start + thread_args->segment_height[0];
+
+    const int width = pv->mask_filtered->plane[0].width;
+    const int height = pv->mask_filtered->plane[0].height;
+    const int stride = pv->mask_filtered->plane[0].stride;
+
+    const int start = segment_start == 0 ? 1 : segment_start;
+    const int stop = segment_stop == height ? height - 1 : segment_stop;
+    if (start >= stop)
+    {
+        return;
+    }
+
+    const size_t rb = pv->ede_row_bytes;
+    uint8_t *base = pv->ede_scratch + (size_t)segment * 6 * rb;
+    uint8_t *e1[3] = { base, base + rb, base + 2 * rb };
+    uint8_t *di[3] = { base + 3 * rb, base + 4 * rb, base + 5 * rb };
+    const uint8_t *src = pv->mask_temp->plane[0].data;
+    uint8_t *out = pv->mask_filtered->plane[0].data;
+
+#define EDE_SLOT(r) ((((r) % 3) + 3) % 3)
+#define EDE_E1(r)                                                           \
+    do {                                                                    \
+        uint8_t *o_ = e1[EDE_SLOT(r)];                                      \
+        if ((r) < 1 || (r) > height - 2)                                    \
+            memset(o_, 0, rb);                                              \
+        else                                                                \
+            mask_erode_row(o_ + 1, src + (size_t)((r) - 1) * stride + 1,    \
+                           src + (size_t)(r) * stride + 1,                  \
+                           src + (size_t)((r) + 1) * stride + 1, width);    \
+    } while (0)
+#define EDE_DI(r)                                                           \
+    do {                                                                    \
+        uint8_t *o_ = di[EDE_SLOT(r)];                                      \
+        if ((r) < 1 || (r) > height - 2)                                    \
+            memset(o_, 0, rb);                                              \
+        else                                                                \
+            mask_dilate_row(o_ + 1, e1[EDE_SLOT((r) - 1)] + 1,              \
+                            e1[EDE_SLOT(r)] + 1,                            \
+                            e1[EDE_SLOT((r) + 1)] + 1, width);              \
+    } while (0)
+
+    EDE_E1(start - 2);
+    EDE_E1(start - 1);
+    EDE_E1(start);
+    EDE_DI(start - 1);
+    EDE_E1(start + 1);
+    EDE_DI(start);
+    for (int r = start; r < stop; r++)
+    {
+        EDE_E1(r + 2);
+        EDE_DI(r + 1);
+        mask_erode_row(out + (size_t)r * stride + 1,
+                       di[EDE_SLOT(r - 1)] + 1, di[EDE_SLOT(r)] + 1,
+                       di[EDE_SLOT(r + 1)] + 1, width);
+    }
+
+#undef EDE_DI
+#undef EDE_E1
+#undef EDE_SLOT
+}
+
 #if defined (__aarch64__)
 static void mask_filter_work(void *thread_args_v)
 {
@@ -1063,8 +1252,11 @@ static int comb_segmenter(hb_filter_private_t *pv)
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
             taskset_cycle(&pv->mask_erode_taskset);
-            taskset_cycle(&pv->mask_dilate_taskset);
-            taskset_cycle(&pv->mask_erode_taskset);
+            if (!pv->ede_fused)
+            {
+                taskset_cycle(&pv->mask_dilate_taskset);
+                taskset_cycle(&pv->mask_erode_taskset);
+            }
         }
     }
     reset_combing_results(pv);
@@ -1362,8 +1554,18 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
+            // The debug mask/composite modes draw into mask_filtered border
+            // cells that the dilate pass reads, so they keep separate passes.
+            if (!(pv->mode & (MODE_MASK | MODE_COMPOSITE)))
+            {
+                pv->ede_row_bytes = (size_t)pv->mask_filtered->plane[0].stride + 64;
+                pv->ede_scratch = calloc((size_t)pv->cpu_count * 6, pv->ede_row_bytes);
+                pv->ede_fused = pv->ede_scratch != NULL;
+            }
+
             if (taskset_init(&pv->mask_erode_taskset, "mask_erode_segment", pv->cpu_count,
-                             sizeof(comb_detect_thread_arg_t), mask_erode_work) == 0)
+                             sizeof(comb_detect_thread_arg_t),
+                             pv->ede_fused ? mask_erode_dilate_erode_work : mask_erode_work) == 0)
             {
                 hb_error("mask erode could not initialize taskset");
                 return -1;
@@ -1493,6 +1695,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
     hb_buffer_close(&pv->mask_temp);
 
     free(pv->gamma_lut);
+    free(pv->ede_scratch);
     free(pv->block_score);
     free(pv);
     filter->private_data = NULL;
