@@ -139,6 +139,32 @@ static inline void FUNC(gamma_expand_row)(float *dst, const pixel *src,
                                           const float *lut, int width, int fstride)
 {
     int x = 0;
+#if BIT_DEPTH == 8
+    // One 64-bit load supplies 8 LUT indices (little-endian AArch64), which
+    // roughly halves load-port pressure versus a byte load per pixel plus
+    // dependent lane-insert loads.
+    for (; x + 8 <= width; x += 8)
+    {
+        uint64_t s;
+        memcpy(&s, src + x, sizeof(s));
+        const float f0 = lut[(s >>  0) & 0xff];
+        const float f1 = lut[(s >>  8) & 0xff];
+        const float f2 = lut[(s >> 16) & 0xff];
+        const float f3 = lut[(s >> 24) & 0xff];
+        const float f4 = lut[(s >> 32) & 0xff];
+        const float f5 = lut[(s >> 40) & 0xff];
+        const float f6 = lut[(s >> 48) & 0xff];
+        const float f7 = lut[(s >> 56) & 0xff];
+        dst[x + 0] = f0;
+        dst[x + 1] = f1;
+        dst[x + 2] = f2;
+        dst[x + 3] = f3;
+        dst[x + 4] = f4;
+        dst[x + 5] = f5;
+        dst[x + 6] = f6;
+        dst[x + 7] = f7;
+    }
+#endif
     const int w4 = width & ~3;
     for (; x < w4; x += 4)
     {
