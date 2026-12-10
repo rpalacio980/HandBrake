@@ -165,8 +165,12 @@ static inline float *FUNC(gamma_ring_row)(float *ring, int n, int row, int base,
     return ring + (size_t)((row - base) % n) * fstride;
 }
 
-static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
-                                              int segment_start, int segment_stop)
+// Rows in [own_start, own_stop) are written to pv->mask; rows outside it
+// (one halo row above/below a segment) go to halo_lo / halo_hi instead.
+static void FUNC(detect_gamma_combed_rows)(hb_filter_private_t *pv,
+                                           int segment_start, int segment_stop,
+                                           int own_start, int own_stop,
+                                           uint8_t *halo_lo, uint8_t *halo_hi)
 {
     // A mishmash of various comb detection tricks
     // picked up from neuron2's Decomb plugin for
@@ -249,7 +253,9 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
 
     for (int y = segment_start; y < segment_stop; y++)
     {
-        uint8_t *mask = &pv->mask->plane[0].data[y * mask_stride];
+        uint8_t *mask = (y < own_start) ? halo_lo :
+                        (y >= own_stop) ? halo_hi :
+                        &pv->mask->plane[0].data[y * mask_stride];
         memset(mask, 0, mask_stride);
         uint32_t mask32[4];
 
@@ -348,6 +354,13 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     }
 
     free(cur_ring);
+}
+
+static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
+                                              int segment_start, int segment_stop)
+{
+    FUNC(detect_gamma_combed_rows)(pv, segment_start, segment_stop,
+                                   segment_start, segment_stop, NULL, NULL);
 }
 
 #else

@@ -98,6 +98,16 @@ struct hb_filter_private_s
 
     void (*detect_gamma_combed_segment)(hb_filter_private_t *pv,
                                         int segment_start, int segment_stop);
+#if defined (__aarch64__)
+    void (*detect_gamma_combed_rows)(hb_filter_private_t *pv,
+                                     int segment_start, int segment_stop,
+                                     int own_start, int own_stop,
+                                     uint8_t *halo_lo, uint8_t *halo_hi);
+#endif
+    // Detect + mask filter fused into the detect taskset (3 rows/segment)
+    int                detect_filter_fused;
+    size_t             halo_bytes;
+    uint8_t           *halo_buf;
     void (*detect_combed_segment)(hb_filter_private_t *pv,
                                   int segment_start, int segment_stop);
     void (*apply_mask)(hb_filter_private_t *pv, hb_buffer_t *b);
@@ -986,6 +996,91 @@ static void comb_detect_check_work(void *thread_args_v)
     }
 }
 
+#if defined (__aarch64__)
+// One row of the FILTER_ERODE_DILATE mask filter, identical to the row loop
+// of mask_filter_work. Pointers are row base + 1.
+static inline void mask_filter_ed_row(uint8_t *dst, const uint8_t *curp,
+                                      const uint8_t *cur, const uint8_t *curn,
+                                      const int width)
+{
+    int xx = 1;
+    for (; xx < width - 8; xx += 8)
+    {
+        uint8x8_t curp_vec = vld1_u8(&curp[xx]);
+        uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
+        uint8x8_t curn_vec = vld1_u8(&curn[xx]);
+
+        uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
+        uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
+
+        uint8x8_t h_count = vand_u8(vand_u8(cur_left, cur_vec), cur_right);
+        uint8x8_t v_count = vand_u8(vand_u8(curp_vec, cur_vec), curn_vec);
+
+        uint8x8_t result = vand_u8(h_count, v_count);
+
+        vst1_u8(&dst[xx], result);
+    }
+    for (; xx < width - 1; xx++)
+    {
+        const int h_count = cur[xx-1] & cur[xx] & cur[xx+1];
+        const int v_count = curp[xx] & cur[xx] & curn[xx];
+
+        dst[xx] = h_count & v_count;
+    }
+}
+
+// Comb detect for this segment plus one halo row on each side (kept in
+// private rows), then the mask filter for this segment's rows. Replaces the
+// separate mask filter taskset cycle with identical mask_temp contents.
+static void comb_detect_and_filter_work(comb_detect_thread_arg_t *thread_args)
+{
+    hb_filter_private_t *pv = thread_args->pv;
+
+    const int segment = thread_args->arg.segment;
+    const int segment_start = thread_args->segment_start[0];
+    const int segment_stop = segment_start + thread_args->segment_height[0];
+
+    const int width = pv->mask->plane[0].width;
+    const int height = pv->mask->plane[0].height;
+    const int stride = pv->mask->plane[0].stride;
+
+    uint8_t *halo_lo = pv->halo_buf + (size_t)segment * 3 * pv->halo_bytes;
+    uint8_t *halo_hi = halo_lo + pv->halo_bytes;
+    uint8_t *tmp     = halo_hi + pv->halo_bytes;
+
+    // Rows outside detect's range are never written in pv->mask (zero);
+    // the halo rows reproduce that when detect does not cover them.
+    memset(halo_lo, 0, pv->halo_bytes);
+    memset(halo_hi, 0, pv->halo_bytes);
+
+    pv->detect_gamma_combed_rows(pv, segment_start - 1, segment_stop + 1,
+                                 segment_start, segment_stop, halo_lo, halo_hi);
+
+    const int start = segment_start == 0 ? 1 : segment_start;
+    const int stop = segment_stop == height ? height - 1 : segment_stop;
+    uint8_t *mask = pv->mask->plane[0].data;
+    uint8_t *dst = pv->mask_temp->plane[0].data;
+
+    for (int y = start; y < stop; y++)
+    {
+        const uint8_t *curp = (y - 1 < segment_start) ? halo_lo : mask + (size_t)(y - 1) * stride;
+        const uint8_t *curn = (y + 1 >= segment_stop) ? halo_hi : mask + (size_t)(y + 1) * stride;
+        const uint8_t *cur  = mask + (size_t)y * stride;
+        if (y + 1 == segment_stop)
+        {
+            // The filter's last column reads one byte past the row: the
+            // stride padding, or (stride == width) the next row's column 0,
+            // which here belongs to the neighbouring segment's halo copy.
+            memcpy(tmp, cur, width);
+            memset(tmp + width, 0, pv->halo_bytes - width);
+            tmp[width] = (stride > width) ? cur[width] : halo_hi[0];
+            cur = tmp;
+        }
+        mask_filter_ed_row(dst + (size_t)y * stride + 1, curp + 1, cur + 1, curn + 1, width);
+    }
+}
+#endif
+
 static void comb_detect_filter_work(void *thread_args_v)
 {
     comb_detect_thread_arg_t *thread_args = thread_args_v;
@@ -994,6 +1089,14 @@ static void comb_detect_filter_work(void *thread_args_v)
     //Process segment (for now just from luma)
     const int segment_start = thread_args->segment_start[0];
     const int segment_stop = segment_start + thread_args->segment_height[0];
+
+#if defined (__aarch64__)
+    if (pv->detect_filter_fused)
+    {
+        comb_detect_and_filter_work(thread_args);
+        return;
+    }
+#endif
 
     if (pv->mode & MODE_GAMMA)
     {
@@ -1059,7 +1162,10 @@ static int comb_segmenter(hb_filter_private_t *pv)
 
     if (pv->mode & MODE_FILTER)
     {
-        taskset_cycle(&pv->mask_filter_taskset);
+        if (!pv->detect_filter_fused)
+        {
+            taskset_cycle(&pv->mask_filter_taskset);
+        }
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
             taskset_cycle(&pv->mask_erode_taskset);
@@ -1201,16 +1307,36 @@ static int comb_detect_init(hb_filter_object_t *filter,
     {
         case 8:
             pv->detect_gamma_combed_segment = detect_gamma_combed_segment_8;
+#if defined (__aarch64__)
+            pv->detect_gamma_combed_rows    = detect_gamma_combed_rows_8;
+#endif
             pv->detect_combed_segment       = detect_combed_segment_8;
             pv->apply_mask                  = apply_mask_8;
             break;
 
         default:
             pv->detect_gamma_combed_segment = detect_gamma_combed_segment_16;
+#if defined (__aarch64__)
+            pv->detect_gamma_combed_rows    = detect_gamma_combed_rows_16;
+#endif
             pv->detect_combed_segment       = detect_combed_segment_16;
             pv->apply_mask                  = apply_mask_16;
             break;
     }
+
+#if defined (__aarch64__)
+    // Fold the mask filter into the detect workers (debug mask/composite
+    // modes keep the separate pass).
+    if ((pv->mode & MODE_GAMMA) && (pv->mode & MODE_FILTER) &&
+        pv->filter_mode == FILTER_ERODE_DILATE &&
+        !(pv->mode & (MODE_MASK | MODE_COMPOSITE)) &&
+        pv->mask->plane[0].width > 0)
+    {
+        pv->halo_bytes = (size_t)pv->mask->plane[0].stride + 64;
+        pv->halo_buf = malloc((size_t)pv->cpu_count * 3 * pv->halo_bytes);
+        pv->detect_filter_fused = pv->halo_buf != NULL;
+    }
+#endif
 
     /*
      * Create comb detection taskset.
@@ -1493,6 +1619,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
     hb_buffer_close(&pv->mask_temp);
 
     free(pv->gamma_lut);
+    free(pv->halo_buf);
     free(pv->block_score);
     free(pv);
     filter->private_data = NULL;
