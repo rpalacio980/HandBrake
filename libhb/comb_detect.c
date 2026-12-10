@@ -504,9 +504,25 @@ static void mask_dilate_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(dilation_threshold);
     uint8x8_t zero_vector = vdup_n_u8(0);
     uint8x8_t result_if_nonzero = vdup_n_u8(1);
+    const uint8x16_t threshold_q = vdupq_n_u8(dilation_threshold);
+    const uint8x16_t one_q = vdupq_n_u8(1);
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        for (; xx < width - 16; xx += 16)
+        {
+            const uint8x16_t cur_vec = vld1q_u8(&cur[xx]);
+            const uint8x16_t sum_p = vaddq_u8(vaddq_u8(vld1q_u8(&curp[xx-1]), vld1q_u8(&curp[xx])),
+                                              vld1q_u8(&curp[xx+1]));
+            const uint8x16_t sum_c = vaddq_u8(vld1q_u8(&cur[xx-1]), vld1q_u8(&cur[xx+1]));
+            const uint8x16_t sum_n = vaddq_u8(vaddq_u8(vld1q_u8(&curn[xx-1]), vld1q_u8(&curn[xx])),
+                                              vld1q_u8(&curn[xx+1]));
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(sum_p, sum_c), sum_n);
+
+            uint8x16_t result = vandq_u8(vcgeq_u8(sum, threshold_q), one_q);
+            result = vbslq_u8(vtstq_u8(cur_vec, cur_vec), one_q, result);
+            vst1q_u8(&dst[xx], result);
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -672,10 +688,27 @@ static void mask_erode_work(void *thread_args_v)
     uint8x8_t threshold = vdup_n_u8(erosion_threshold);
     uint8x8_t result_if_zero = vdup_n_u8(0);
     uint8x8_t conv_vector = vdup_n_u8(1);
+    const uint8x16_t threshold_q = vdupq_n_u8(erosion_threshold);
+    const uint8x16_t one_q = vdupq_n_u8(1);
 
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        for (; xx < width - 16; xx += 16)
+        {
+            const uint8x16_t cur_vec = vld1q_u8(&cur[xx]);
+            const uint8x16_t sum_p = vaddq_u8(vaddq_u8(vld1q_u8(&curp[xx-1]), vld1q_u8(&curp[xx])),
+                                              vld1q_u8(&curp[xx+1]));
+            const uint8x16_t sum_c = vaddq_u8(vld1q_u8(&cur[xx-1]), vld1q_u8(&cur[xx+1]));
+            const uint8x16_t sum_n = vaddq_u8(vaddq_u8(vld1q_u8(&curn[xx-1]), vld1q_u8(&curn[xx])),
+                                              vld1q_u8(&curn[xx+1]));
+            const uint8x16_t sum = vaddq_u8(vaddq_u8(sum_p, sum_c), sum_n);
+
+            // count >= threshold where cur != 0, else 0
+            uint8x16_t result = vandq_u8(vcgeq_u8(sum, threshold_q), one_q);
+            result = vandq_u8(result, vtstq_u8(cur_vec, cur_vec));
+            vst1q_u8(&dst[xx], result);
+        }
         for (; xx < width - 8; xx += 8)
         {
             uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -842,6 +875,12 @@ static void mask_filter_work(void *thread_args_v)
         for (int yy = start; yy < stop; yy++)
         {
             int xx = 1;
+            for (; xx < width - 16; xx += 16)
+            {
+                const uint8x16_t h_count = vandq_u8(vandq_u8(vld1q_u8(&cur[xx-1]), vld1q_u8(&cur[xx])),
+                                                    vld1q_u8(&cur[xx+1]));
+                vst1q_u8(&dst[xx], h_count);
+            }
             for (; xx < width - 8; xx += 8)
             {
                 uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
@@ -868,6 +907,15 @@ static void mask_filter_work(void *thread_args_v)
         for (int yy = start; yy < stop; yy++)
         {
             int xx = 1;
+            for (; xx < width - 16; xx += 16)
+            {
+                const uint8x16_t cur_vec = vld1q_u8(&cur[xx]);
+                const uint8x16_t h_count = vandq_u8(vandq_u8(vld1q_u8(&cur[xx-1]), cur_vec),
+                                                    vld1q_u8(&cur[xx+1]));
+                const uint8x16_t v_count = vandq_u8(vandq_u8(vld1q_u8(&curp[xx]), cur_vec),
+                                                    vld1q_u8(&curn[xx]));
+                vst1q_u8(&dst[xx], vandq_u8(h_count, v_count));
+            }
             for (; xx < width - 8; xx += 8)
             {
                 uint8x8_t curp_vec = vld1_u8(&curp[xx]);
