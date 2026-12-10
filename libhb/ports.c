@@ -1077,10 +1077,24 @@ int hb_thread_has_exited( hb_thread_t * t )
 /************************************************************************
  * Portable mutex implementation
  ***********************************************************************/
+#if defined(SYS_MINGW)
+/*
+ * On Windows use native slim reader/writer locks and condition variables.
+ * winpthreads emulates pthread mutexes/condvars on top of events and
+ * semaphores, which makes every lock/signal/wait considerably heavier.
+ * Semantics are unchanged: non-recursive mutex, condition waits may wake
+ * spuriously and all callers re-check their predicate.
+ */
+struct hb_lock_s
+{
+    SRWLOCK lock;
+};
+#else
 struct hb_lock_s
 {
     pthread_mutex_t mutex;
 };
+#endif
 
 /************************************************************************
  * hb_lock_init()
@@ -1094,6 +1108,13 @@ hb_lock_t * hb_lock_init()
 {
     hb_lock_t * l = calloc( 1, sizeof( hb_lock_t ) );
 
+#if defined(SYS_MINGW)
+    if (l != NULL)
+    {
+        InitializeSRWLock(&l->lock);
+    }
+    return l;
+#else
     pthread_mutexattr_t mta;
 
     pthread_mutexattr_init(&mta);
@@ -1106,6 +1127,7 @@ hb_lock_t * hb_lock_init()
     pthread_mutex_init( &l->mutex, &mta );
 
     return l;
+#endif
 }
 
 void hb_lock_close( hb_lock_t ** _l )
@@ -1116,7 +1138,9 @@ void hb_lock_close( hb_lock_t ** _l )
     {
         return;
     }
+#if !defined(SYS_MINGW)
     pthread_mutex_destroy( &l->mutex );
+#endif
     free( l );
 
     *_l = NULL;
@@ -1124,12 +1148,20 @@ void hb_lock_close( hb_lock_t ** _l )
 
 void hb_lock( hb_lock_t * l )
 {
+#if defined(SYS_MINGW)
+    AcquireSRWLockExclusive( &l->lock );
+#else
     pthread_mutex_lock( &l->mutex );
+#endif
 }
 
 void hb_unlock( hb_lock_t * l )
 {
+#if defined(SYS_MINGW)
+    ReleaseSRWLockExclusive( &l->lock );
+#else
     pthread_mutex_unlock( &l->mutex );
+#endif
 }
 
 /************************************************************************
@@ -1137,7 +1169,11 @@ void hb_unlock( hb_lock_t * l )
  ***********************************************************************/
 struct hb_cond_s
 {
+#if defined(SYS_MINGW)
+    CONDITION_VARIABLE  cond;
+#else
     pthread_cond_t      cond;
+#endif
 };
 
 /************************************************************************
@@ -1156,7 +1192,11 @@ hb_cond_t * hb_cond_init()
     if( c == NULL )
         return NULL;
 
+#if defined(SYS_MINGW)
+    InitializeConditionVariable( &c->cond );
+#else
     pthread_cond_init( &c->cond, NULL );
+#endif
     return c;
 }
 
@@ -1168,7 +1208,9 @@ void hb_cond_close( hb_cond_t ** _c )
     {
         return;
     }
+#if !defined(SYS_MINGW)
     pthread_cond_destroy( &c->cond );
+#endif
     free( c );
 
     *_c = NULL;
@@ -1176,7 +1218,11 @@ void hb_cond_close( hb_cond_t ** _c )
 
 void hb_cond_wait( hb_cond_t * c, hb_lock_t * lock )
 {
+#if defined(SYS_MINGW)
+    SleepConditionVariableSRW( &c->cond, &lock->lock, INFINITE, 0 );
+#else
     pthread_cond_wait( &c->cond, &lock->mutex );
+#endif
 }
 
 void hb_clock_gettime( struct timespec *tp )
@@ -1195,22 +1241,35 @@ void hb_yield(void)
 
 void hb_cond_timedwait( hb_cond_t * c, hb_lock_t * lock, int msec )
 {
+#if defined(SYS_MINGW)
+    SleepConditionVariableSRW( &c->cond, &lock->lock,
+                               msec > 0 ? (DWORD)msec : 0, 0 );
+#else
     struct timespec ts;
     hb_clock_gettime(&ts);
     ts.tv_nsec += (msec % 1000) * 1000000;
     ts.tv_sec += msec / 1000 + (ts.tv_nsec / 1000000000);
     ts.tv_nsec %= 1000000000;
     pthread_cond_timedwait( &c->cond, &lock->mutex, &ts );
+#endif
 }
 
 void hb_cond_signal( hb_cond_t * c )
 {
+#if defined(SYS_MINGW)
+    WakeConditionVariable( &c->cond );
+#else
     pthread_cond_signal( &c->cond );
+#endif
 }
 
 void hb_cond_broadcast( hb_cond_t * c )
 {
+#if defined(SYS_MINGW)
+    WakeAllConditionVariable( &c->cond );
+#else
     pthread_cond_broadcast( &c->cond );
+#endif
 }
 
 /************************************************************************
