@@ -90,6 +90,10 @@ struct hb_filter_private_s
     int                cpu_count;
     int                segment_height[3];
 
+    // Per mask-filter segment: nonzero if the erode/dilate-mode filter
+    // pass wrote any nonzero byte to mask_temp for this frame.
+    uint8_t           *filter_segment_nonzero;
+
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
     taskset_t          mask_filter_taskset; // Threads for comb detect mask filter
@@ -865,6 +869,8 @@ static void mask_filter_work(void *thread_args_v)
     }
     else
     {
+        uint8x8_t any_vec = vdup_n_u8(0);
+        int any = 0;
         for (int yy = start; yy < stop; yy++)
         {
             int xx = 1;
@@ -881,6 +887,7 @@ static void mask_filter_work(void *thread_args_v)
                 uint8x8_t v_count = vand_u8(vand_u8(curp_vec, cur_vec), curn_vec);
 
                 uint8x8_t result = vand_u8(h_count, v_count);
+                any_vec = vorr_u8(any_vec, result);
 
                 vst1_u8(&dst[xx], result);
             }
@@ -890,12 +897,15 @@ static void mask_filter_work(void *thread_args_v)
                 const int v_count = curp[xx] & cur[xx] & curn[xx];
 
                 dst[xx] = h_count & v_count;
+                any |= dst[xx];
             }
             curp += stride;
             cur += stride;
             curn += stride;
             dst += stride;
         }
+        pv->filter_segment_nonzero[thread_args->arg.segment] =
+            (any | vmaxv_u8(any_vec)) != 0;
     }
 }
 #else
@@ -943,6 +953,7 @@ static void mask_filter_work(void *thread_args_v)
                      &pv->mask_filtered->plane[0].data[c * stride + 1] :
                      &pv->mask_temp->plane[0].data[c * stride + 1] ;
 
+    int any = 0;
     for (int yy = start; yy < stop; yy++)
     {
         for (int xx = 1; xx < width - 1; xx++)
@@ -958,12 +969,14 @@ static void mask_filter_work(void *thread_args_v)
             {
                 dst[xx] = h_count & v_count;
             }
+            any |= dst[xx];
         }
         curp += stride;
         cur += stride;
         curn += stride;
         dst += stride;
     }
+    pv->filter_segment_nonzero[thread_args->arg.segment] = any != 0;
 }
 #endif
 
@@ -1062,6 +1075,24 @@ static int comb_segmenter(hb_filter_private_t *pv)
         taskset_cycle(&pv->mask_filter_taskset);
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
+            // If the filter pass left mask_temp entirely zero, erode,
+            // dilate, erode all produce an all-zero mask_filtered and every
+            // block score is 0.  With block_threshold >= 2 such scores can
+            // never reach threshold / 2, so the result is HB_COMB_NONE and
+            // the remaining passes can be skipped.  Every interior cell of
+            // mask_filtered is rewritten by the next frame's erode pass, so
+            // leaving it stale here is never observable.
+            int any = 0;
+            for (int ii = 0; ii < pv->cpu_count; ii++)
+            {
+                any |= pv->filter_segment_nonzero[ii];
+            }
+            if (!any && pv->block_threshold >= 2)
+            {
+                reset_combing_results(pv);
+                return check_combing_results(pv);
+            }
+
             taskset_cycle(&pv->mask_erode_taskset);
             taskset_cycle(&pv->mask_dilate_taskset);
             taskset_cycle(&pv->mask_erode_taskset);
@@ -1184,6 +1215,13 @@ static int comb_detect_init(hb_filter_object_t *filter,
 
     pv->segment_height[1] = hb_image_height(init->pix_fmt, pv->segment_height[0], 1);
     pv->segment_height[2] = hb_image_height(init->pix_fmt, pv->segment_height[0], 2);
+
+    pv->filter_segment_nonzero = calloc(pv->cpu_count, sizeof(uint8_t));
+    if (pv->filter_segment_nonzero == NULL)
+    {
+        hb_error("comb_detect: calloc failed");
+        return -1;
+    }
 
     /* Allocate buffers to store comb masks. */
     pv->mask = hb_frame_buffer_init(AV_PIX_FMT_GRAY8,
@@ -1493,6 +1531,7 @@ static void comb_detect_close(hb_filter_object_t *filter)
     hb_buffer_close(&pv->mask_temp);
 
     free(pv->gamma_lut);
+    free(pv->filter_segment_nonzero);
     free(pv->block_score);
     free(pv);
     filter->private_data = NULL;
