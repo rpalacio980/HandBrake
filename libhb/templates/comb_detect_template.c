@@ -206,6 +206,10 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
     float32x4_t v_three = vdupq_n_f32(3.0f);
     uint32x4_t v_one = vdupq_n_u32(1);
     uint32x4_t v_exhaustive_check = vdupq_n_u32(pv->force_exaustive_check);
+#if BIT_DEPTH == 8
+    const uint8x16_t v_dpos = vdupq_n_u8((uint8_t)pv->gamma_pos_min_delta);
+    const uint8x16_t v_dneg = vdupq_n_u8((uint8_t)pv->gamma_neg_min_delta);
+#endif
 
     if (segment_start >= segment_stop)
     {
@@ -260,9 +264,38 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
         const float *gcur_down2  = FUNC(gamma_ring_row)(cur_ring, 5, y + 2, cur_base, fstride);
         const pixel *prev = prev_base + (size_t)y * stride_prev;
         const pixel *next = next_base + (size_t)y * stride_next;
+#if BIT_DEPTH == 8
+        const pixel *rcur  = cur_basep + (size_t)y * stride_cur;
+        const pixel *rup   = rcur - stride_cur;
+        const pixel *rdown = rcur + stride_cur;
+#endif
 
         for (int x = 0; x < width; x += 4)
         {
+#if BIT_DEPTH == 8
+            // Exact integer prefilter: the gamma LUT is monotonic, so the
+            // spatial condition below can only hold where the raw pixel
+            // exceeds (or falls below) both vertical neighbours by at least
+            // the precomputed minimum delta. Skip 16 pixels when none can.
+            if ((x & 15) == 0 && x + 16 <= width)
+            {
+                const uint8x16_t c = vld1q_u8(rcur + x);
+                const uint8x16_t u = vld1q_u8(rup + x);
+                const uint8x16_t d = vld1q_u8(rdown + x);
+                const uint8x16_t pos = vandq_u8(vcgeq_u8(vqsubq_u8(c, u), v_dpos),
+                                                vcgeq_u8(vqsubq_u8(c, d), v_dpos));
+                const uint8x16_t neg = vandq_u8(vcgeq_u8(vqsubq_u8(u, c), v_dneg),
+                                                vcgeq_u8(vqsubq_u8(d, c), v_dneg));
+                if (vmaxvq_u8(vorrq_u8(pos, neg)) == 0)
+                {
+                    prev += 16;
+                    next += 16;
+                    mask += 16;
+                    x += 12;
+                    continue;
+                }
+            }
+#endif
             uint32x4_t mask_vec = vdupq_n_u32(0);
 
             float32x4_t cur_vec = vld1q_f32(gcur + x);

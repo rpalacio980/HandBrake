@@ -73,6 +73,10 @@ struct hb_filter_private_s
     int                comb32detect_min;
     int                comb32detect_max;
     float             *gamma_lut;
+    // Minimum raw 8-bit vertical deltas that can satisfy the gamma spatial
+    // threshold (exact necessary condition, used as a prefilter)
+    int                gamma_pos_min_delta;
+    int                gamma_neg_min_delta;
 
     int                comb_detect_ready;
     int                force_exaustive_check;
@@ -1081,6 +1085,40 @@ static void build_gamma_lut(hb_filter_private_t *pv)
     }
 }
 
+static void build_gamma_spatial_prefilter(hb_filter_private_t *pv)
+{
+    // 0 disables the prefilter (every lane passes)
+    pv->gamma_pos_min_delta = 0;
+    pv->gamma_neg_min_delta = 0;
+    if (pv->depth != 8)
+    {
+        return;
+    }
+
+    // Smallest (c - u) / (u - c) for which the gamma spatial test can be true,
+    // evaluated with the same single precision ops as the detection code.
+    const float athresh = pv->gamma_spatial_threshold;
+    const float athresh_neg = -athresh;
+    int pos = 255, neg = 255;
+    for (int u = 0; u < 256; u++)
+    {
+        for (int c = 0; c < 256; c++)
+        {
+            const float diff = pv->gamma_lut[c] - pv->gamma_lut[u];
+            if (diff > athresh && c - u < pos)
+            {
+                pos = c - u;
+            }
+            if (diff < athresh_neg && u - c < neg)
+            {
+                neg = u - c;
+            }
+        }
+    }
+    pv->gamma_pos_min_delta = pos > 0 ? pos : 0;
+    pv->gamma_neg_min_delta = neg > 0 ? neg : 0;
+}
+
 static int comb_detect_init(hb_filter_object_t *filter,
                             hb_filter_init_t   *init)
 {
@@ -1158,6 +1196,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
     pv->gamma_motion_threshold    = (float)pv->motion_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold   = (float)pv->spatial_threshold / (float)pv->max_value;
     pv->gamma_spatial_threshold6  = 6 * pv->gamma_spatial_threshold;
+    build_gamma_spatial_prefilter(pv);
     pv->spatial_threshold_squared = pv->spatial_threshold * pv->spatial_threshold;
     pv->spatial_threshold6        = 6 * pv->spatial_threshold;
     pv->comb32detect_min = pv->depth >= 8 ? 10 << (pv->depth - 8) : 10;
