@@ -28,6 +28,12 @@ Original "Faster" settings:
 #define FILTER_CLASSIC 1
 #define FILTER_ERODE_DILATE 2
 
+// Stages run on the shared per-segment taskset
+#define STAGE_DETECT      0
+#define STAGE_MASK_FILTER 1
+#define STAGE_MASK_ERODE  2
+#define STAGE_MASK_DILATE 3
+
 #include "handbrake/handbrake.h"
 #include "handbrake/taskset.h"
 
@@ -89,6 +95,7 @@ struct hb_filter_private_s
 
     int                cpu_count;
     int                segment_height[3];
+    int                segment_stage;
 
     taskset_t          comb_detect_filter_taskset; // Threads for comb detection
     taskset_t          comb_detect_check_taskset;  // Threads for comb check
@@ -1005,6 +1012,39 @@ static void comb_detect_filter_work(void *thread_args_v)
     }
 }
 
+// Detection and the mask filter/erode/dilate passes share an identical row
+// segmentation, so they all run on one taskset. The same worker (and so
+// likely the same core's cache) handles the same rows through every stage,
+// and only one set of worker threads exists instead of four.
+static void comb_detect_segment_work(void *thread_args_v)
+{
+    comb_detect_thread_arg_t *thread_args = thread_args_v;
+    hb_filter_private_t *pv = thread_args->pv;
+
+    switch (pv->segment_stage)
+    {
+        case STAGE_MASK_FILTER:
+            mask_filter_work(thread_args_v);
+            break;
+        case STAGE_MASK_ERODE:
+            mask_erode_work(thread_args_v);
+            break;
+        case STAGE_MASK_DILATE:
+            mask_dilate_work(thread_args_v);
+            break;
+        case STAGE_DETECT:
+        default:
+            comb_detect_filter_work(thread_args_v);
+            break;
+    }
+}
+
+static void run_segment_stage(hb_filter_private_t *pv, int stage)
+{
+    pv->segment_stage = stage;
+    taskset_cycle(&pv->comb_detect_filter_taskset);
+}
+
 static void store_ref(hb_filter_private_t *pv, hb_buffer_t *b)
 {
     // Free unused buffer
@@ -1055,16 +1095,16 @@ static int comb_segmenter(hb_filter_private_t *pv)
      * Now that all data for comb detection is ready for
      * our threads, fire them off and wait for their completion.
      */
-    taskset_cycle(&pv->comb_detect_filter_taskset);
+    run_segment_stage(pv, STAGE_DETECT);
 
     if (pv->mode & MODE_FILTER)
     {
-        taskset_cycle(&pv->mask_filter_taskset);
+        run_segment_stage(pv, STAGE_MASK_FILTER);
         if (pv->filter_mode == FILTER_ERODE_DILATE)
         {
-            taskset_cycle(&pv->mask_erode_taskset);
-            taskset_cycle(&pv->mask_dilate_taskset);
-            taskset_cycle(&pv->mask_erode_taskset);
+            run_segment_stage(pv, STAGE_MASK_ERODE);
+            run_segment_stage(pv, STAGE_MASK_DILATE);
+            run_segment_stage(pv, STAGE_MASK_ERODE);
         }
     }
     reset_combing_results(pv);
@@ -1216,7 +1256,7 @@ static int comb_detect_init(hb_filter_object_t *filter,
      * Create comb detection taskset.
      */
     if (taskset_init(&pv->comb_detect_filter_taskset, "comb_detect_filter_segment", pv->cpu_count,
-                     sizeof(comb_detect_thread_arg_t), comb_detect_filter_work) == 0)
+                     sizeof(comb_detect_thread_arg_t), comb_detect_segment_work) == 0)
     {
         hb_error("comb_detect could not initialize taskset");
         return -1;
