@@ -507,25 +507,31 @@ static void mask_dilate_work(void *thread_args_v)
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        // Separable 3x3 sum: column sums (p + c + n) are carried from one
+        // iteration to the next, so each 8-pixel step loads and adds only
+        // the new right-hand columns.  u8 arithmetic is modulo 256 exactly
+        // like the original neighbour sum, so results are identical.
+        uint8x8_t cur_left = vdup_n_u8(0);
+        uint8x8_t col_left = vdup_n_u8(0);
+        if (xx < width - 8)
+        {
+            cur_left = vld1_u8(&cur[xx-1]);
+            col_left = vadd_u8(vadd_u8(vld1_u8(&curp[xx-1]), cur_left),
+                               vld1_u8(&curn[xx-1]));
+        }
         for (; xx < width - 8; xx += 8)
         {
-            uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
-            uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
-            uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+            uint8x8_t cur_next = vld1_u8(&cur[xx+7]);
+            uint8x8_t col_next = vadd_u8(vadd_u8(vld1_u8(&curp[xx+7]), cur_next),
+                                         vld1_u8(&curn[xx+7]));
 
-            uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
-            uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+            uint8x8_t cur_vec = vext_u8(cur_left, cur_next, 1);
+            uint8x8_t box = vadd_u8(vadd_u8(col_left, vext_u8(col_left, col_next, 1)),
+                                    vext_u8(col_left, col_next, 2));
+            uint8x8_t sum = vsub_u8(box, cur_vec);
 
-            uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
-            uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
-
-            uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
-            uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
-
-            uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
-            uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
-            uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
-            uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+            cur_left = cur_next;
+            col_left = col_next;
 
             uint8x8_t result_8 = vcge_u8(sum, threshold);
             uint8x8_t result = vand_u8(result_8, result_if_nonzero);
@@ -676,25 +682,31 @@ static void mask_erode_work(void *thread_args_v)
     for (int yy = start; yy < stop; yy++)
     {
         int xx = 1;
+        // Separable 3x3 sum: column sums (p + c + n) are carried from one
+        // iteration to the next, so each 8-pixel step loads and adds only
+        // the new right-hand columns.  u8 arithmetic is modulo 256 exactly
+        // like the original neighbour sum, so results are identical.
+        uint8x8_t cur_left = vdup_n_u8(0);
+        uint8x8_t col_left = vdup_n_u8(0);
+        if (xx < width - 8)
+        {
+            cur_left = vld1_u8(&cur[xx-1]);
+            col_left = vadd_u8(vadd_u8(vld1_u8(&curp[xx-1]), cur_left),
+                               vld1_u8(&curn[xx-1]));
+        }
         for (; xx < width - 8; xx += 8)
         {
-            uint8x8_t cur_left = vld1_u8(&cur[xx-1]);
-            uint8x8_t curp_left = vld1_u8(&curp[xx-1]);
-            uint8x8_t curn_left = vld1_u8(&curn[xx-1]);
+            uint8x8_t cur_next = vld1_u8(&cur[xx+7]);
+            uint8x8_t col_next = vadd_u8(vadd_u8(vld1_u8(&curp[xx+7]), cur_next),
+                                         vld1_u8(&curn[xx+7]));
 
-            uint8x8_t curp_vec = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 1);
-            uint8x8_t curp_right = vext_u8(curp_left, vld1_u8(&curp[xx+7]), 2);
+            uint8x8_t cur_vec = vext_u8(cur_left, cur_next, 1);
+            uint8x8_t box = vadd_u8(vadd_u8(col_left, vext_u8(col_left, col_next, 1)),
+                                    vext_u8(col_left, col_next, 2));
+            uint8x8_t sum = vsub_u8(box, cur_vec);
 
-            uint8x8_t cur_vec = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 1);
-            uint8x8_t cur_right = vext_u8(cur_left, vld1_u8(&cur[xx+7]), 2);
-
-            uint8x8_t curn_vec = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 1);
-            uint8x8_t curn_right = vext_u8(curn_left, vld1_u8(&curn[xx+7]), 2);
-
-            uint8x8_t sum_p = vadd_u8(vadd_u8(curp_left, curp_vec), curp_right);
-            uint8x8_t sum_c = vadd_u8(cur_left, cur_right);
-            uint8x8_t sum_n = vadd_u8(vadd_u8(curn_left, curn_vec), curn_right);
-            uint8x8_t sum = vadd_u8(vadd_u8(sum_p, sum_c), sum_n);
+            cur_left = cur_next;
+            col_left = col_next;
 
             uint8x8_t result = vcge_u8(sum, threshold);
             result = vand_u8(result, conv_vector);
