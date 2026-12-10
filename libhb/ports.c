@@ -593,6 +593,43 @@ int hb_platform_init()
         hb_error("setvbuf(stderr, NULL, _IONBF, 0) failed!");
         return -1;
     }
+
+    /*
+     * Opt this process out of execution-speed power throttling (EcoQoS).
+     * Encoding runs without a foreground window (console, service or
+     * remote session), where Windows may otherwise classify its threads as
+     * background/low QoS and park them on efficiency cores or at reduced
+     * clock speeds.  This only affects scheduling, never output.
+     * Resolved dynamically so older Windows versions are unaffected.
+     */
+#if defined(SYS_MINGW)
+    {
+        typedef struct
+        {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        } hb_power_throttling_state_t;
+        typedef BOOL (WINAPI *hb_set_process_information_f)(HANDLE, int, LPVOID, DWORD);
+
+        HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+        hb_set_process_information_f set_process_information = NULL;
+        if (kernel32 != NULL)
+        {
+            set_process_information = (hb_set_process_information_f)
+                (void *)GetProcAddress(kernel32, "SetProcessInformation");
+        }
+        if (set_process_information != NULL)
+        {
+            hb_power_throttling_state_t state;
+            state.Version     = 1;   // PROCESS_POWER_THROTTLING_CURRENT_VERSION
+            state.ControlMask = 0x1; // PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+            state.StateMask   = 0;   // explicitly disable throttling
+            // 4 == ProcessPowerThrottling; failure is harmless.
+            set_process_information(GetCurrentProcess(), 4, &state, sizeof(state));
+        }
+    }
+#endif
 #endif
 
     init_cpu_info();
