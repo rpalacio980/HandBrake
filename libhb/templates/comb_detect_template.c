@@ -279,41 +279,6 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
 
             if (vmaxvq_u32(condition) > 0)
             {
-                uint32x4_t motion = vdupq_n_u32(0);
-                uint32x4_t motion1 = vdupq_n_u32(0);
-                if (mthresh > 0)
-                {
-                    float32x4_t prev_vec = {lut[prev[0]], lut[prev[1]], lut[prev[2]], lut[prev[3]]};
-                    float32x4_t next_vec = {lut[next[0]], lut[next[1]], lut[next[2]], lut[next[3]]};
-                    float32x4_t next_up_1_vec =  {lut[next[up_1_next + 0]], lut[next[up_1_next + 1]],
-                                                  lut[next[up_1_next + 2]], lut[next[up_1_next + 3]]};
-                    float32x4_t next_down_1_vec =  {lut[next[down_1_next + 0]], lut[next[down_1_next + 1]],
-                                                    lut[next[down_1_next + 2]], lut[next[down_1_next + 3]]};
-                    float32x4_t abs_diff1 = vabdq_f32(prev_vec, cur_vec);
-                    float32x4_t abs_diff2 = vabdq_f32(cur_up1_vec, next_up_1_vec);
-                    float32x4_t abs_diff3 = vabdq_f32(cur_down1_vec, next_down_1_vec);
-
-                    motion = vcgtq_f32(vminq_f32(vminq_f32(abs_diff1, abs_diff2), abs_diff3), v_mthresh);
-
-                    float32x4_t prev_up_1_vec =  {lut[prev[up_1_prev + 0]], lut[prev[up_1_prev + 1]],
-                                                  lut[prev[up_1_prev + 2]], lut[prev[up_1_prev + 3]]};
-                    float32x4_t prev_down_1_vec =  {lut[prev[down_1_prev + 0]], lut[prev[down_1_prev + 1]],
-                                                    lut[prev[down_1_prev + 2]], lut[prev[down_1_prev + 3]]};
-                    float32x4_t abs_diff4 = vabdq_f32(next_vec, cur_vec);
-                    float32x4_t abs_diff5 = vabdq_f32(prev_up_1_vec, cur_up1_vec);
-                    float32x4_t abs_diff6 = vabdq_f32(prev_down_1_vec, cur_down1_vec);
-
-                    motion1 = vcgtq_f32(vminq_f32(vminq_f32(abs_diff4, abs_diff5), abs_diff6), v_mthresh);
-                    motion = vorrq_u32(motion, motion1);
-                }
-                else
-                {
-                    motion = vdupq_n_u32(1);
-                }
-
-                uint32x4_t motion_check = vorrq_u32(motion, v_exhaustive_check);
-                motion_check = vcgtq_u32(motion_check, mask_vec);
-
                 float32x4_t cur_up2_vec = vld1q_f32(gcur_up2 + x);
                 float32x4_t cur_down2_vec = vld1q_f32(gcur_down2 + x);
 
@@ -323,16 +288,58 @@ static void FUNC(detect_gamma_combed_segment)(hb_filter_private_t *pv,
                     vmulq_f32(vaddq_f32(cur_up1_vec, cur_down1_vec), v_three));
 
                 uint32x4_t combing_cond = vcgtq_f32(combing1, v_athresh6);
-                mask_vec = vandq_u32(combing_cond, motion_check);
-                mask_vec = vandq_u32(mask_vec, condition);
-                mask_vec = vandq_u32(mask_vec, v_one);
+                const uint32x4_t candidate = vandq_u32(combing_cond, condition);
 
-                vst1q_u32(mask32, mask_vec);
+                // The mask is candidate & motion_check, so the motion test
+                // (prev/next LUT gathers) is only needed when some lane of the
+                // cheap cur-only test passes; otherwise the mask stays zero.
+                if (vmaxvq_u32(candidate) > 0)
+                {
+                    uint32x4_t motion = vdupq_n_u32(0);
+                    uint32x4_t motion1 = vdupq_n_u32(0);
+                    if (mthresh > 0)
+                    {
+                        float32x4_t prev_vec = {lut[prev[0]], lut[prev[1]], lut[prev[2]], lut[prev[3]]};
+                        float32x4_t next_vec = {lut[next[0]], lut[next[1]], lut[next[2]], lut[next[3]]};
+                        float32x4_t next_up_1_vec =  {lut[next[up_1_next + 0]], lut[next[up_1_next + 1]],
+                                                      lut[next[up_1_next + 2]], lut[next[up_1_next + 3]]};
+                        float32x4_t next_down_1_vec =  {lut[next[down_1_next + 0]], lut[next[down_1_next + 1]],
+                                                        lut[next[down_1_next + 2]], lut[next[down_1_next + 3]]};
+                        float32x4_t abs_diff1 = vabdq_f32(prev_vec, cur_vec);
+                        float32x4_t abs_diff2 = vabdq_f32(cur_up1_vec, next_up_1_vec);
+                        float32x4_t abs_diff3 = vabdq_f32(cur_down1_vec, next_down_1_vec);
 
-                mask[0] = mask32[0];
-                mask[1] = mask32[1];
-                mask[2] = mask32[2];
-                mask[3] = mask32[3];
+                        motion = vcgtq_f32(vminq_f32(vminq_f32(abs_diff1, abs_diff2), abs_diff3), v_mthresh);
+
+                        float32x4_t prev_up_1_vec =  {lut[prev[up_1_prev + 0]], lut[prev[up_1_prev + 1]],
+                                                      lut[prev[up_1_prev + 2]], lut[prev[up_1_prev + 3]]};
+                        float32x4_t prev_down_1_vec =  {lut[prev[down_1_prev + 0]], lut[prev[down_1_prev + 1]],
+                                                        lut[prev[down_1_prev + 2]], lut[prev[down_1_prev + 3]]};
+                        float32x4_t abs_diff4 = vabdq_f32(next_vec, cur_vec);
+                        float32x4_t abs_diff5 = vabdq_f32(prev_up_1_vec, cur_up1_vec);
+                        float32x4_t abs_diff6 = vabdq_f32(prev_down_1_vec, cur_down1_vec);
+
+                        motion1 = vcgtq_f32(vminq_f32(vminq_f32(abs_diff4, abs_diff5), abs_diff6), v_mthresh);
+                        motion = vorrq_u32(motion, motion1);
+                    }
+                    else
+                    {
+                        motion = vdupq_n_u32(1);
+                    }
+
+                    uint32x4_t motion_check = vorrq_u32(motion, v_exhaustive_check);
+                    motion_check = vcgtq_u32(motion_check, mask_vec);
+
+                    mask_vec = vandq_u32(candidate, motion_check);
+                    mask_vec = vandq_u32(mask_vec, v_one);
+
+                    vst1q_u32(mask32, mask_vec);
+
+                    mask[0] = mask32[0];
+                    mask[1] = mask32[1];
+                    mask[2] = mask32[2];
+                    mask[3] = mask32[3];
+                }
             }
             prev += 4;
             next += 4;
