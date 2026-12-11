@@ -703,9 +703,9 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
 // the integral-image patch differences exactly, because both are the same
 // integer sum below 2^32. The per-pixel weight lookup and float accumulation
 // are unchanged.
-static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                                    uint32_t *colsum,
-                                   uint32_t *patch,
                              const pixel *p1,
                              const pixel *p2,
                              const pixel *cmp_row,
@@ -741,36 +741,20 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
     }
 
     {
-        int x = 0;
-        for (; x + 4 <= dst_w; x += 4)
-        {
-            uint32x4_t acc = vld1q_u32(colsum + x);
-            for (int j = 1; j < n; j++)
-            {
-                acc = vaddq_u32(acc, vld1q_u32(colsum + x + j));
-            }
-            vst1q_u32(patch + x, acc);
-        }
-        for (; x < dst_w; x++)
-        {
-            uint32_t s = 0;
-            for (int j = 0; j < n; j++)
-            {
-                s += colsum[x + j];
-            }
-            patch[x] = s;
-        }
-
         // Same per-pixel operations as the scalar loop below. Rejected lanes
         // get weight +0.0f, which leaves both non-negative sums bit-identical
         // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
         // The vector accumulation is written as the same expressions as the
         // scalar one so the compiler contracts both the same way.
         float *sums = (float *)row_sums;
-        x = 0;
+        int x = 0;
         for (; x + 4 <= dst_w; x += 4)
         {
-            const uint32x4_t d     = vld1q_u32(patch + x);
+            uint32x4_t d = vld1q_u32(colsum + x);
+            for (int j = 1; j < n; j++)
+            {
+                d = vaddq_u32(d, vld1q_u32(colsum + x + j));
+            }
             const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
             const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
             const uint32x4_t idx   = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
@@ -794,7 +778,11 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
         }
         for (; x < dst_w; x++)
         {
-            const integral_pixel diff = patch[x];
+            integral_pixel diff = 0;
+            for (int j = 0; j < n; j++)
+            {
+                diff += colsum[x + j];
+            }
 
             if (diff < diff_max)
             {
@@ -809,6 +797,33 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
                 }
             }
         }
+    }
+}
+
+// The patch size is a compile-time constant for the common 7x7 case, so the
+// horizontal box sum is fully unrolled there.
+static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
+                                   uint32_t *colsum,
+                             const pixel *p1,
+                             const pixel *p2,
+                             const pixel *cmp_row,
+                                   int bw,
+                                   int dst_w,
+                                   int y,
+                                   int n,
+                             const float *exptable,
+                             const float  weight_fact_table,
+                             const uint64_t diff_max)
+{
+    if (n == 7)
+    {
+        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, 7,
+                                 exptable, weight_fact_table, diff_max);
+    }
+    else
+    {
+        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, n,
+                                 exptable, weight_fact_table, diff_max);
     }
 }
 
@@ -857,7 +872,6 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     const pixel *src_pre = compare_pre[0];
 
     struct PixelSum *row_sums = malloc(dst_w * sizeof(struct PixelSum));
-    uint32_t *patch  = malloc(dst_w * sizeof(uint32_t));
     uint32_t *colsum = malloc((size_t)nframes * r * r * cols * sizeof(uint32_t));
 
     for (int y = 0; y < dst_h; y++)
@@ -884,7 +898,6 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
 
                     FUNC(nlmeans_row_neon)(row_sums,
                                            colsum + (size_t)disp * cols,
-                                           patch,
                                            src_pre        + (-n_half     )*bw - n_half,
                                            compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
                                            compare[f] + (y+dy)*bw + dx,
@@ -904,7 +917,6 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     }
 
     free(row_sums);
-    free(patch);
     free(colsum);
 }
 #endif
