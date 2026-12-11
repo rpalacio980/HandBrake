@@ -700,10 +700,14 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
 #if NLMEANS_EXPSIZE == 128
 // exptable indices of 16 pixels as bytes. Rejected lanes (diff >= diff_max)
 // get index NLMEANS_EXPSIZE - 1, whose entry nlmeans_init always sets to 0,
-// so their weight is +0.0f exactly as with the explicit mask.
+// so their weight is +0.0f exactly as with the explicit mask. When masked is
+// 0 the caller has established that every rejected diff already maps to an
+// index >= NLMEANS_EXPSIZE - 1 (see nlmeans_row_neon), so the clamp alone
+// gives the same index.
 static inline __attribute__((always_inline))
 uint8x16_t FUNC(nlmeans_idx16_neon)(const uint32_t *cs,
                                     int n,
+                                    int masked,
                                     uint32x4_t dm,
                                     uint32x4_t dm_mask,
                                     uint32x4_t idx_max,
@@ -717,10 +721,13 @@ uint8x16_t FUNC(nlmeans_idx16_neon)(const uint32_t *cs,
         {
             d = vaddq_u32(d, vld1q_u32(cs + 4*k + j));
         }
-        const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
         const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
-        idx[k] = vorrq_u32(vminq_u32(vreinterpretq_u32_s32(fidx), idx_max),
-                           vbicq_u32(idx_max, valid));
+        idx[k] = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
+        if (masked)
+        {
+            const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
+            idx[k] = vorrq_u32(idx[k], vbicq_u32(idx_max, valid));
+        }
     }
     return vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(idx[0]), vmovn_u32(idx[1]))),
                        vmovn_u16(vcombine_u16(vmovn_u32(idx[2]), vmovn_u32(idx[3]))));
@@ -778,6 +785,7 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                                    int y,
                                    int init,
                                    int n,
+                                   int masked,
                              const float *exptable,
                              const uint8_t *exp_bytes,
                              const float  weight_fact_table,
@@ -824,8 +832,8 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
         // and used for two 16-pixel lookups.
         for (; x + 32 <= dst_w; x += 32)
         {
-            const uint8x16_t ia = FUNC(nlmeans_idx16_neon)(colsum + x,      n, dm, dm_mask, idx_max, wft);
-            const uint8x16_t ib = FUNC(nlmeans_idx16_neon)(colsum + x + 16, n, dm, dm_mask, idx_max, wft);
+            const uint8x16_t ia = FUNC(nlmeans_idx16_neon)(colsum + x,      n, masked, dm, dm_mask, idx_max, wft);
+            const uint8x16_t ib = FUNC(nlmeans_idx16_neon)(colsum + x + 16, n, masked, dm, dm_mask, idx_max, wft);
             const uint8x16_t ia_hi = vsubq_u8(ia, idx_hi_off);
             const uint8x16_t ib_hi = vsubq_u8(ib, idx_hi_off);
             uint8x16_t ba[4], bb[4];
@@ -855,7 +863,7 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
         }
         for (; x + 16 <= dst_w; x += 16)
         {
-            const uint8x16_t i8    = FUNC(nlmeans_idx16_neon)(colsum + x, n, dm, dm_mask, idx_max, wft);
+            const uint8x16_t i8    = FUNC(nlmeans_idx16_neon)(colsum + x, n, masked, dm, dm_mask, idx_max, wft);
             const uint8x16_t i8_hi = vsubq_u8(i8, idx_hi_off);
             uint8x16_t b[4];
             for (int k = 0; k < 4; k++)
@@ -1000,14 +1008,27 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
                              const float  weight_fact_table,
                              const uint64_t diff_max)
 {
-    if (n == 7)
+    // The vector index is (int)((float)diff * weight_fact_table), clamped to
+    // NLMEANS_EXPSIZE - 1; every step is monotonic non-decreasing in diff.
+    // So if diff_max itself already maps to an index >= NLMEANS_EXPSIZE - 1,
+    // every rejected diff (>= diff_max) clamps to that index, whose weight is
+    // 0, and the explicit rejection mask is redundant. It is also redundant
+    // when diff_max exceeds every uint32 diff.
+    const int masked = diff_max <= UINT32_MAX &&
+                       !((float)(uint32_t)diff_max * weight_fact_table >= (float)(NLMEANS_EXPSIZE - 1));
+    if (n == 7 && !masked)
     {
-        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7,
+        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 0,
+                                 exptable, exp_bytes, weight_fact_table, diff_max);
+    }
+    else if (n == 7)
+    {
+        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 1,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else
     {
-        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, n,
+        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, n, 1,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
 }
