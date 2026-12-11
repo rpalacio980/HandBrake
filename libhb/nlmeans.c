@@ -55,6 +55,11 @@
 #include "handbrake/taskset.h"
 #include "handbrake/nlmeans.h"
 
+#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#include <arm_neon.h>
+#define NLMEANS_NEON_AVERAGE 1
+#endif
+
 #define NLMEANS_STRENGTH_LUMA_DEFAULT      6
 #define NLMEANS_STRENGTH_CHROMA_DEFAULT    6
 #define NLMEANS_ORIGIN_TUNE_LUMA_DEFAULT   1

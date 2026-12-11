@@ -741,7 +741,54 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                     const integral_pixel *integral_ptr1 = integral + (y  -1)*integral_stride - 1;
                     const integral_pixel *integral_ptr2 = integral + (y+n-1)*integral_stride - 1;
 
-                    for (int x = 0; x < dst_w; x++)
+                    int x = 0;
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+                    // Same per-pixel operations as the scalar loop below. Rejected lanes
+                    // get weight +0.0f, which leaves both non-negative sums bit-identical
+                    // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
+                    // The vector accumulation is written as the same expressions as the
+                    // scalar one so the compiler contracts both the same way.
+                    {
+                        const int dm_all          = diff_max > UINT32_MAX;
+                        const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
+                        const uint32x4_t dm_mask  = vdupq_n_u32(dm_all ? UINT32_MAX : 0);
+                        const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
+                        const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
+                        const pixel *cmp_row      = compare + (y+dy)*bw + dx;
+                        float *sums               = (float *)(tmp_data + y*dst_w);
+
+                        for (; x + 4 <= dst_w; x += 4)
+                        {
+                            const uint32x4_t d = vaddq_u32(vsubq_u32(vsubq_u32(vld1q_u32(integral_ptr2 + x + n),
+                                                                               vld1q_u32(integral_ptr2 + x)),
+                                                                     vld1q_u32(integral_ptr1 + x + n)),
+                                                           vld1q_u32(integral_ptr1 + x));
+                            const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
+                            const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
+                            const uint32x4_t idx   = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
+
+                            float32x4_t w = vdupq_n_f32(0.0f);
+                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 0), w, 0);
+                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 1), w, 1);
+                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 2), w, 2);
+                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 3), w, 3);
+                            w = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(w), valid));
+
+                            uint32_t c4;
+                            memcpy(&c4, cmp_row + x, sizeof(c4));
+                            const uint8x8_t   c8 = vreinterpret_u8_u32(vdup_n_u32(c4));
+                            const float32x4_t c  = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(c8))));
+
+                            float32x4x2_t s = vld2q_f32(sums + 2*x);
+                            s.val[0] += w;
+                            s.val[1] += w * c;
+                            vst2q_f32(sums + 2*x, s);
+                        }
+                        integral_ptr1 += x;
+                        integral_ptr2 += x;
+                    }
+#endif
+                    for (; x < dst_w; x++)
                     {
 
                         // Difference between patches
