@@ -648,6 +648,11 @@ static void FUNC(build_integral_scalar)(void *integral,
 }
 
 #if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+// Layout after the 4 exptable byte planes: enable flag, top-byte maximum and
+// step thresholds for the compare-based top byte plane.
+#define NLMEANS_EXP_B3       (4 * NLMEANS_EXPSIZE)
+#define NLMEANS_EXP_B3_STEPS 6
+
 // Adds the squared differences of row a/b to the column sums and, when oa is
 // given, subtracts those of row oa/ob. Results are exact patch column sums
 // (at most NLMEANS_PATCH_SIZE_MAX * 255^2), so the uint32 arithmetic never wraps
@@ -775,10 +780,27 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                                               vmovn_u16(vcombine_u16(vmovn_u32(idx[2]), vmovn_u32(idx[3]))));
             const uint8x16_t i8_hi = vsubq_u8(i8, idx_hi_off);
             uint8x16_t b[4];
-            for (int k = 0; k < 4; k++)
+            for (int k = 0; k < 3; k++)
             {
                 b[k] = vqtbx4q_u8(vqtbl4q_u8(vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE), i8),
                                   vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64), i8_hi);
+            }
+            if (exp_bytes[NLMEANS_EXP_B3])
+            {
+                // Top byte (sign + high exponent bits) is a non-increasing step
+                // function of the index: max minus the number of thresholds
+                // reached, and 0 for the zero entry 127 (verified at setup).
+                uint8x16_t b3 = vdupq_n_u8(exp_bytes[NLMEANS_EXP_B3 + 1]);
+                for (int k = 0; k < NLMEANS_EXP_B3_STEPS; k++)
+                {
+                    b3 = vaddq_u8(b3, vcgeq_u8(i8, vdupq_n_u8(exp_bytes[NLMEANS_EXP_B3 + 2 + k])));
+                }
+                b[3] = vbicq_u8(b3, vceqq_u8(i8, vdupq_n_u8(NLMEANS_EXPSIZE - 1)));
+            }
+            else
+            {
+                b[3] = vqtbx4q_u8(vqtbl4q_u8(vld1q_u8_x4(exp_bytes + 3*NLMEANS_EXPSIZE), i8),
+                                  vld1q_u8_x4(exp_bytes + 3*NLMEANS_EXPSIZE + 64), i8_hi);
             }
             const uint8x16x2_t z01 = vzipq_u8(b[0], b[1]);
             const uint8x16x2_t z23 = vzipq_u8(b[2], b[3]);
@@ -992,7 +1014,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     const pixel *src_pre = compare_pre[0];
 
     // Byte planes of exptable for the table-lookup weight path
-    uint8_t exp_bytes[4 * NLMEANS_EXPSIZE];
+    uint8_t exp_bytes[NLMEANS_EXP_B3 + 2 + NLMEANS_EXP_B3_STEPS];
     for (int i = 0; i < NLMEANS_EXPSIZE; i++)
     {
         uint32_t bits;
@@ -1001,6 +1023,45 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         {
             exp_bytes[k*NLMEANS_EXPSIZE + i] = (uint8_t)(bits >> (8*k));
         }
+    }
+    // Step thresholds for computing the top byte plane with compares instead
+    // of table lookups; only enabled if they reproduce every entry exactly.
+    {
+        const uint8_t *b3 = exp_bytes + 3*NLMEANS_EXPSIZE;
+        uint8_t *cfg = exp_bytes + NLMEANS_EXP_B3;
+        memset(cfg, 0, 2 + NLMEANS_EXP_B3_STEPS);
+        cfg[1] = b3[0];
+        int steps = 0, ok = 1;
+        for (int i = 1; i < NLMEANS_EXPSIZE - 1 && ok; i++)
+        {
+            for (int k = b3[i-1]; k > b3[i]; k--)
+            {
+                if (steps == NLMEANS_EXP_B3_STEPS)
+                {
+                    ok = 0;
+                    break;
+                }
+                cfg[2 + steps++] = (uint8_t)i;
+            }
+        }
+        for (int k = steps; k < NLMEANS_EXP_B3_STEPS; k++)
+        {
+            cfg[2 + k] = 0xff;
+        }
+        for (int i = 0; i < NLMEANS_EXPSIZE && ok; i++)
+        {
+            uint8_t v = cfg[1];
+            for (int k = 0; k < NLMEANS_EXP_B3_STEPS; k++)
+            {
+                v -= i >= cfg[2 + k];
+            }
+            if (i == NLMEANS_EXPSIZE - 1)
+            {
+                v = 0;
+            }
+            ok = v == b3[i];
+        }
+        cfg[0] = (uint8_t)ok;
     }
 
     struct PixelSum *row_sums = malloc(dst_w * sizeof(struct PixelSum));
