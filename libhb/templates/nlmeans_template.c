@@ -697,31 +697,27 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
     }
 }
 
-// Equivalent of build_integral + the scalar averaging loop for one displacement.
-// Patch sums are computed as separable box sums (column sums slid down one row
-// at a time, then an n-tap horizontal sum). They equal the integral-image patch
-// differences exactly, because both are the same integer sum below 2^32.
-// The per-pixel weight lookup and float accumulation are unchanged.
-static void FUNC(nlmeans_displacement_neon)(struct PixelSum *tmp_data,
-                                            uint32_t *colsum,
-                                            uint32_t *patch,
-                                      const pixel *src_pre,
-                                      const pixel *compare,
-                                      const pixel *compare_pre,
-                                            int bw,
-                                            int dst_w,
-                                            int dst_h,
-                                            int dx,
-                                            int dy,
-                                            int n,
-                                      const float *exptable,
-                                      const float  weight_fact_table,
-                                      const uint64_t diff_max)
+// Equivalent of build_integral + the scalar averaging loop for one displacement
+// and one output row y. Patch sums are computed as separable box sums (column
+// sums slid down one row at a time, then an n-tap horizontal sum). They equal
+// the integral-image patch differences exactly, because both are the same
+// integer sum below 2^32. The per-pixel weight lookup and float accumulation
+// are unchanged.
+static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
+                                   uint32_t *colsum,
+                                   uint32_t *patch,
+                             const pixel *p1,
+                             const pixel *p2,
+                             const pixel *cmp_row,
+                                   int bw,
+                                   int dst_w,
+                                   int y,
+                                   int n,
+                             const float *exptable,
+                             const float  weight_fact_table,
+                             const uint64_t diff_max)
 {
-    const int n_half = (n-1) /2;
-    const int cols   = dst_w + n - 1;
-    const pixel *p1  = src_pre     + (-n_half     )*bw - n_half;
-    const pixel *p2  = compare_pre + (-n_half + dy)*bw - n_half + dx;
+    const int cols = dst_w + n - 1;
 
     const int dm_all          = diff_max > UINT32_MAX;
     const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
@@ -729,21 +725,22 @@ static void FUNC(nlmeans_displacement_neon)(struct PixelSum *tmp_data,
     const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
     const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
 
-    memset(colsum, 0, cols * sizeof(uint32_t));
-    for (int k = 0; k < n; k++)
+    if (y == 0)
     {
-        FUNC(nlmeans_colsum_row)(colsum, cols, p1 + k*bw, p2 + k*bw, NULL, NULL);
+        memset(colsum, 0, cols * sizeof(uint32_t));
+        for (int k = 0; k < n; k++)
+        {
+            FUNC(nlmeans_colsum_row)(colsum, cols, p1 + k*bw, p2 + k*bw, NULL, NULL);
+        }
+    }
+    else
+    {
+        FUNC(nlmeans_colsum_row)(colsum, cols,
+                                 p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
+                                 p1 + (y  -1)*bw, p2 + (y  -1)*bw);
     }
 
-    for (int y = 0; y < dst_h; y++)
     {
-        if (y > 0)
-        {
-            FUNC(nlmeans_colsum_row)(colsum, cols,
-                                     p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
-                                     p1 + (y  -1)*bw, p2 + (y  -1)*bw);
-        }
-
         int x = 0;
         for (; x + 4 <= dst_w; x += 4)
         {
@@ -769,8 +766,7 @@ static void FUNC(nlmeans_displacement_neon)(struct PixelSum *tmp_data,
         // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
         // The vector accumulation is written as the same expressions as the
         // scalar one so the compiler contracts both the same way.
-        const pixel *cmp_row = compare + (y+dy)*bw + dx;
-        float *sums          = (float *)(tmp_data + y*dst_w);
+        float *sums = (float *)row_sums;
         x = 0;
         for (; x + 4 <= dst_w; x += 4)
         {
@@ -808,12 +804,108 @@ static void FUNC(nlmeans_displacement_neon)(struct PixelSum *tmp_data,
                 {
                     const float weight = exptable[diffidx];
 
-                    tmp_data[y*dst_w + x].weight_sum += weight;
-                    tmp_data[y*dst_w + x].pixel_sum  += weight * cmp_row[x];
+                    row_sums[x].weight_sum += weight;
+                    row_sums[x].pixel_sum  += weight * cmp_row[x];
                 }
             }
         }
     }
+}
+
+// Row-major variant of nlmeans_plane. Each output pixel receives exactly the
+// same contributions in the same (frame, dy, dx) order as the generic code,
+// but all displacements are applied to one row before moving to the next, so
+// the pixel sums only need a single L1-resident row instead of a full-frame
+// array that is streamed through 17 times. Each displacement keeps its own
+// sliding column sums. Prefiltering is done for all frames up front, in the
+// same frame order; it only depends on the input frames.
+static void FUNC(nlmeans_plane_neon)(Frame *frame,
+                                     int slot,
+                                     int frame_pool_size,
+                                     int prefilter,
+                                     int plane,
+                                     int nframes,
+                                     pixel *dst,
+                                     int dst_w,
+                                     int dst_s,
+                                     int dst_h,
+                                     double origin_tune,
+                                     int n,
+                                     int r,
+                               const float *exptable,
+                               const float  weight_fact_table,
+                               const uint64_t diff_max)
+{
+    const int r_half = (r-1) /2;
+    const int n_half = (n-1) /2;
+
+    const pixel *src = frame[slot].plane[plane].image;
+    const int w      = frame[slot].plane[plane].w;
+    const int border = frame[slot].plane[plane].border;
+    const int bw     = w + 2 * border;
+    const int cols   = dst_w + n - 1;
+
+    const pixel *compare[NLMEANS_FRAMES_MAX];
+    const pixel *compare_pre[NLMEANS_FRAMES_MAX];
+    for (int f = 0; f < nframes; f++)
+    {
+        Frame *f_frame = &frame[(slot + f) % frame_pool_size];
+        FUNC(nlmeans_prefilter)(&f_frame->plane[plane], prefilter);
+        compare[f]     = f_frame->plane[plane].image;
+        compare_pre[f] = f_frame->plane[plane].image_pre;
+    }
+    const pixel *src_pre = compare_pre[0];
+
+    struct PixelSum *row_sums = malloc(dst_w * sizeof(struct PixelSum));
+    uint32_t *patch  = malloc(dst_w * sizeof(uint32_t));
+    uint32_t *colsum = malloc((size_t)nframes * r * r * cols * sizeof(uint32_t));
+
+    for (int y = 0; y < dst_h; y++)
+    {
+        memset(row_sums, 0, dst_w * sizeof(struct PixelSum));
+
+        int disp = 0;
+        for (int f = 0; f < nframes; f++)
+        {
+            for (int dy = -r_half; dy <= r_half; dy++)
+            {
+                for (int dx = -r_half; dx <= r_half; dx++, disp++)
+                {
+                    // Apply special weight tuning to origin patch
+                    if (dx == 0 && dy == 0 && f == 0)
+                    {
+                        for (int x = 0; x < dst_w; x++)
+                        {
+                            row_sums[x].weight_sum += origin_tune;
+                            row_sums[x].pixel_sum  += origin_tune * src[y*bw + x];
+                        }
+                        continue;
+                    }
+
+                    FUNC(nlmeans_row_neon)(row_sums,
+                                           colsum + (size_t)disp * cols,
+                                           patch,
+                                           src_pre        + (-n_half     )*bw - n_half,
+                                           compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
+                                           compare[f] + (y+dy)*bw + dx,
+                                           bw, dst_w, y, n,
+                                           exptable, weight_fact_table, diff_max);
+                }
+            }
+        }
+
+        // Copy row without border
+        pixel result;
+        for (int x = 0; x < dst_w; x++)
+        {
+            result = (pixel)(row_sums[x].pixel_sum / row_sums[x].weight_sum);
+            *(dst + y*dst_s + x) = result ? result : *(src + y*bw + x);
+        }
+    }
+
+    free(row_sums);
+    free(patch);
+    free(colsum);
 }
 #endif
 
@@ -838,6 +930,13 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
     pixel *dst = in_dst;
     const int r_half = (r-1) /2;
 
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+    FUNC(nlmeans_plane_neon)(frame, slot, frame_pool_size, prefilter, plane, nframes,
+                             dst, dst_w, dst_s, dst_h, origin_tune, n, r,
+                             exptable, weight_fact_table, diff_max);
+    return;
+#endif
+
     // Source image
     const pixel *src = frame[slot].plane[plane].image;
     const pixel *src_pre;
@@ -850,15 +949,8 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
 
     // Allocate integral image
     const int integral_stride    = ((dst_w + n + 15) / 16 * 16) + 2 * 16;
-#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
-    integral_pixel* const integral_mem = NULL;
-    integral_pixel* const integral     = NULL;
-    uint32_t *colsum = malloc((dst_w + n) * sizeof(uint32_t));
-    uint32_t *patch  = malloc(dst_w * sizeof(uint32_t));
-#else
     integral_pixel* const integral_mem = calloc(integral_stride * (dst_h + n + 1), sizeof(integral_pixel));
     integral_pixel* const integral     = integral_mem + integral_stride + 16;
-#endif
 
     // Iterate through available frames; temporal neighbors wrap around the buffer pool
     for (int f = 0; f < nframes; f++)
@@ -896,14 +988,6 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                     }
                     continue;
                 }
-
-#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
-                FUNC(nlmeans_displacement_neon)(tmp_data, colsum, patch,
-                                                src_pre, compare, compare_pre,
-                                                bw, dst_w, dst_h, dx, dy, n,
-                                                exptable, weight_fact_table, diff_max);
-                continue;
-#endif
 
                 // Build integral
                 functions->build_integral(integral,
@@ -968,10 +1052,6 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
 
     free(tmp_data);
     free(integral_mem);
-#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
-    free(colsum);
-    free(patch);
-#endif
 }
 
 #undef pixel_2
