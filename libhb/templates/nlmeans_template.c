@@ -837,6 +837,13 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                 const uint8x16x4_t thi = vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64);
                 ba[k] = vqtbx4q_u8(ba[k], thi, ia_hi);
                 bb[k] = vqtbx4q_u8(bb[k], thi, ib_hi);
+#if defined(__aarch64__)
+                // Scheduling barrier (no code): this plane's lookups complete
+                // before the next plane's table loads, so only one 8-register
+                // table pair is live instead of the scheduler hoisting all
+                // table loads and spilling/reloading them through the stack.
+                __asm__ __volatile__("" : "+w"(ba[k]), "+w"(bb[k]) : : "memory");
+#endif
             }
             uint32x4_t wa[4], wb[4];
             FUNC(nlmeans_zip_bytes_neon)(ba, wa);
