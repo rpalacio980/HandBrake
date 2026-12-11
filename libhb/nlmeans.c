@@ -180,6 +180,8 @@ struct hb_filter_private_s
     int         frame_pool_size;   // total slots in the frame buffer pool
     int         frame_pool_head;   // slot index of the oldest buffered frame
     int         frame_pool_count;  // number of frames currently buffered
+    int         batch_size;        // buffered frames needed to start a batch
+    int         batch_pending;     // a batch is running on the taskset
 
     taskset_t   taskset;
     nlmeans_thread_arg_t ** thread_data;
@@ -401,7 +403,11 @@ static int nlmeans_init(hb_filter_object_t *filter,
     }
     hb_log("NLMeans using %i threads", pv->threads);
 
-    pv->frame_pool_size = pv->threads + max_frames;
+    // A batch processes the oldest threads frames and needs max_frames - 1
+    // temporal neighbors after them. The extra threads slots let the next
+    // batch's frames be buffered while the current batch is still running.
+    pv->batch_size      = pv->threads + max_frames;
+    pv->frame_pool_size = pv->batch_size + pv->threads;
     pv->frame = calloc(pv->frame_pool_size, sizeof(Frame));
     if (pv->frame == NULL)
     {
@@ -454,6 +460,16 @@ static void nlmeans_close(hb_filter_object_t *filter)
     if (pv == NULL)
     {
         return;
+    }
+
+    if (pv->batch_pending)
+    {
+        taskset_wait(&pv->taskset);
+        pv->batch_pending = 0;
+        for (int t = 0; t < pv->threads; t++)
+        {
+            hb_buffer_close(&pv->thread_data[t]->out);
+        }
     }
 
     taskset_fini(&pv->taskset);
@@ -576,14 +592,11 @@ static void nlmeans_add_frame(hb_filter_private_t *pv, hb_buffer_t *buf)
     pv->frame_pool_count++;
 }
 
-static hb_buffer_t * nlmeans_filter(hb_filter_private_t *pv)
+// Waits for the running batch and returns its output frames in order.
+static hb_buffer_t * nlmeans_finish_batch(hb_filter_private_t *pv)
 {
-    if (pv->frame_pool_count < pv->frame_pool_size)
-    {
-        return NULL;
-    }
-
-    taskset_cycle(&pv->taskset);
+    taskset_wait(&pv->taskset);
+    pv->batch_pending = 0;
 
     // Advance the frame head and decrease the frame count to release processed frames,
     // effectively removing the oldest threads number of frames from the buffer pool
@@ -597,8 +610,31 @@ static hb_buffer_t * nlmeans_filter(hb_filter_private_t *pv)
     for (int t = 0; t < pv->threads; t++)
     {
         hb_buffer_list_append(&list, pv->thread_data[t]->out);
+        pv->thread_data[t]->out = NULL;
     }
     return hb_buffer_list_clear(&list);
+}
+
+// Batches start at the same input frames as before (whenever batch_size frames
+// are buffered) and process the same frames, but run asynchronously: new input
+// frames go to slots the running batch does not touch, and its output is
+// collected once the pool is full, before the next batch is started.
+static hb_buffer_t * nlmeans_filter(hb_filter_private_t *pv)
+{
+    hb_buffer_t *out = NULL;
+
+    if (pv->batch_pending && pv->frame_pool_count >= pv->frame_pool_size)
+    {
+        out = nlmeans_finish_batch(pv);
+    }
+
+    if (!pv->batch_pending && pv->frame_pool_count >= pv->batch_size)
+    {
+        taskset_start(&pv->taskset);
+        pv->batch_pending = 1;
+    }
+
+    return out;
 }
 
 static hb_buffer_t * nlmeans_filter_flush(hb_filter_private_t *pv)
@@ -606,6 +642,10 @@ static hb_buffer_t * nlmeans_filter_flush(hb_filter_private_t *pv)
     hb_buffer_list_t list;
 
     hb_buffer_list_clear(&list);
+    if (pv->batch_pending)
+    {
+        hb_buffer_list_append(&list, nlmeans_finish_batch(pv));
+    }
     for (int f = 0; f < pv->frame_pool_count; f++)
     {
         const int slot = (pv->frame_pool_head + f) % pv->frame_pool_size;

@@ -99,6 +99,16 @@ taskset_thread( taskset_t *ts, int thr_idx )
 void
 taskset_cycle( taskset_t *ts )
 {
+    taskset_start( ts );
+    taskset_wait( ts );
+}
+
+/*
+ * Release all threads for one run without waiting for them.
+ */
+void
+taskset_start( taskset_t *ts )
+{
     int i;
     if ( !ts->task_thread_started ) {
         for ( i = 0; i < ts->thread_count; i++ ) {
@@ -120,7 +130,15 @@ taskset_cycle( taskset_t *ts )
         hb_cond_signal( thread->begin_cond );
         hb_unlock( thread->lock );
     }
+}
 
+/*
+ * Wait for the run released by taskset_start() to complete on all threads.
+ */
+void
+taskset_wait( taskset_t *ts )
+{
+    int i;
     /*
      * Wait until all threads have completed.  Note that we must
      * loop here as hb_cond_wait() on some platforms (e.g pthread_cond_wait)

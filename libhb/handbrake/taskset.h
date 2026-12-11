@@ -39,6 +39,8 @@ typedef struct hb_taskset_thread_arg_s {
 
 int taskset_init( taskset_t *, const char* /* descr */, int /*thread_count*/, size_t /*user_arg_size*/, thread_func_t *);
 void taskset_cycle( taskset_t * );
+void taskset_start( taskset_t * );
+void taskset_wait( taskset_t * );
 void taskset_fini( taskset_t * );
 
 static inline void *taskset_thread_args( taskset_t *, int );
