@@ -647,6 +647,176 @@ static void FUNC(build_integral_scalar)(void *integral,
     }
 }
 
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+// Adds the squared differences of row a/b to the column sums and, when oa is
+// given, subtracts those of row oa/ob. Results are exact patch column sums
+// (at most NLMEANS_PATCH_SIZE_MAX * 255^2), so the uint32 arithmetic never wraps
+// at the end of an update.
+static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
+                                     int cols,
+                               const pixel *a,
+                               const pixel *b,
+                               const pixel *oa,
+                               const pixel *ob)
+{
+    int x = 0;
+    for (; x + 16 <= cols; x += 16)
+    {
+        const uint8x16_t d  = vabdq_u8(vld1q_u8(a + x), vld1q_u8(b + x));
+        const uint16x8_t lo = vmull_u8(vget_low_u8(d),  vget_low_u8(d));
+        const uint16x8_t hi = vmull_u8(vget_high_u8(d), vget_high_u8(d));
+        uint32x4_t c0 = vaddw_u16(vld1q_u32(colsum + x),      vget_low_u16(lo));
+        uint32x4_t c1 = vaddw_u16(vld1q_u32(colsum + x + 4),  vget_high_u16(lo));
+        uint32x4_t c2 = vaddw_u16(vld1q_u32(colsum + x + 8),  vget_low_u16(hi));
+        uint32x4_t c3 = vaddw_u16(vld1q_u32(colsum + x + 12), vget_high_u16(hi));
+        if (oa)
+        {
+            const uint8x16_t e   = vabdq_u8(vld1q_u8(oa + x), vld1q_u8(ob + x));
+            const uint16x8_t olo = vmull_u8(vget_low_u8(e),  vget_low_u8(e));
+            const uint16x8_t ohi = vmull_u8(vget_high_u8(e), vget_high_u8(e));
+            c0 = vsubw_u16(c0, vget_low_u16(olo));
+            c1 = vsubw_u16(c1, vget_high_u16(olo));
+            c2 = vsubw_u16(c2, vget_low_u16(ohi));
+            c3 = vsubw_u16(c3, vget_high_u16(ohi));
+        }
+        vst1q_u32(colsum + x,      c0);
+        vst1q_u32(colsum + x + 4,  c1);
+        vst1q_u32(colsum + x + 8,  c2);
+        vst1q_u32(colsum + x + 12, c3);
+    }
+    for (; x < cols; x++)
+    {
+        const int d = (int)a[x] - (int)b[x];
+        uint32_t v = colsum[x] + (uint32_t)(d * d);
+        if (oa)
+        {
+            const int e = (int)oa[x] - (int)ob[x];
+            v -= (uint32_t)(e * e);
+        }
+        colsum[x] = v;
+    }
+}
+
+// Equivalent of build_integral + the scalar averaging loop for one displacement.
+// Patch sums are computed as separable box sums (column sums slid down one row
+// at a time, then an n-tap horizontal sum). They equal the integral-image patch
+// differences exactly, because both are the same integer sum below 2^32.
+// The per-pixel weight lookup and float accumulation are unchanged.
+static void FUNC(nlmeans_displacement_neon)(struct PixelSum *tmp_data,
+                                            uint32_t *colsum,
+                                            uint32_t *patch,
+                                      const pixel *src_pre,
+                                      const pixel *compare,
+                                      const pixel *compare_pre,
+                                            int bw,
+                                            int dst_w,
+                                            int dst_h,
+                                            int dx,
+                                            int dy,
+                                            int n,
+                                      const float *exptable,
+                                      const float  weight_fact_table,
+                                      const uint64_t diff_max)
+{
+    const int n_half = (n-1) /2;
+    const int cols   = dst_w + n - 1;
+    const pixel *p1  = src_pre     + (-n_half     )*bw - n_half;
+    const pixel *p2  = compare_pre + (-n_half + dy)*bw - n_half + dx;
+
+    const int dm_all          = diff_max > UINT32_MAX;
+    const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
+    const uint32x4_t dm_mask  = vdupq_n_u32(dm_all ? UINT32_MAX : 0);
+    const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
+    const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
+
+    memset(colsum, 0, cols * sizeof(uint32_t));
+    for (int k = 0; k < n; k++)
+    {
+        FUNC(nlmeans_colsum_row)(colsum, cols, p1 + k*bw, p2 + k*bw, NULL, NULL);
+    }
+
+    for (int y = 0; y < dst_h; y++)
+    {
+        if (y > 0)
+        {
+            FUNC(nlmeans_colsum_row)(colsum, cols,
+                                     p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
+                                     p1 + (y  -1)*bw, p2 + (y  -1)*bw);
+        }
+
+        int x = 0;
+        for (; x + 4 <= dst_w; x += 4)
+        {
+            uint32x4_t acc = vld1q_u32(colsum + x);
+            for (int j = 1; j < n; j++)
+            {
+                acc = vaddq_u32(acc, vld1q_u32(colsum + x + j));
+            }
+            vst1q_u32(patch + x, acc);
+        }
+        for (; x < dst_w; x++)
+        {
+            uint32_t s = 0;
+            for (int j = 0; j < n; j++)
+            {
+                s += colsum[x + j];
+            }
+            patch[x] = s;
+        }
+
+        // Same per-pixel operations as the scalar loop below. Rejected lanes
+        // get weight +0.0f, which leaves both non-negative sums bit-identical
+        // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
+        // The vector accumulation is written as the same expressions as the
+        // scalar one so the compiler contracts both the same way.
+        const pixel *cmp_row = compare + (y+dy)*bw + dx;
+        float *sums          = (float *)(tmp_data + y*dst_w);
+        x = 0;
+        for (; x + 4 <= dst_w; x += 4)
+        {
+            const uint32x4_t d     = vld1q_u32(patch + x);
+            const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
+            const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
+            const uint32x4_t idx   = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
+
+            float32x4_t w = vdupq_n_f32(0.0f);
+            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 0), w, 0);
+            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 1), w, 1);
+            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 2), w, 2);
+            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 3), w, 3);
+            w = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(w), valid));
+
+            uint32_t c4;
+            memcpy(&c4, cmp_row + x, sizeof(c4));
+            const uint8x8_t   c8 = vreinterpret_u8_u32(vdup_n_u32(c4));
+            const float32x4_t c  = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(c8))));
+
+            float32x4x2_t s = vld2q_f32(sums + 2*x);
+            s.val[0] += w;
+            s.val[1] += w * c;
+            vst2q_f32(sums + 2*x, s);
+        }
+        for (; x < dst_w; x++)
+        {
+            const integral_pixel diff = patch[x];
+
+            if (diff < diff_max)
+            {
+                const int diffidx = (int)(diff * weight_fact_table);
+
+                if (diffidx < NLMEANS_EXPSIZE)
+                {
+                    const float weight = exptable[diffidx];
+
+                    tmp_data[y*dst_w + x].weight_sum += weight;
+                    tmp_data[y*dst_w + x].pixel_sum  += weight * cmp_row[x];
+                }
+            }
+        }
+    }
+}
+#endif
+
 static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                                 Frame *frame,
                                 int slot,
@@ -680,8 +850,15 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
 
     // Allocate integral image
     const int integral_stride    = ((dst_w + n + 15) / 16 * 16) + 2 * 16;
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+    integral_pixel* const integral_mem = NULL;
+    integral_pixel* const integral     = NULL;
+    uint32_t *colsum = malloc((dst_w + n) * sizeof(uint32_t));
+    uint32_t *patch  = malloc(dst_w * sizeof(uint32_t));
+#else
     integral_pixel* const integral_mem = calloc(integral_stride * (dst_h + n + 1), sizeof(integral_pixel));
     integral_pixel* const integral     = integral_mem + integral_stride + 16;
+#endif
 
     // Iterate through available frames; temporal neighbors wrap around the buffer pool
     for (int f = 0; f < nframes; f++)
@@ -720,6 +897,14 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                     continue;
                 }
 
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+                FUNC(nlmeans_displacement_neon)(tmp_data, colsum, patch,
+                                                src_pre, compare, compare_pre,
+                                                bw, dst_w, dst_h, dx, dy, n,
+                                                exptable, weight_fact_table, diff_max);
+                continue;
+#endif
+
                 // Build integral
                 functions->build_integral(integral,
                                           integral_stride,
@@ -741,54 +926,7 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                     const integral_pixel *integral_ptr1 = integral + (y  -1)*integral_stride - 1;
                     const integral_pixel *integral_ptr2 = integral + (y+n-1)*integral_stride - 1;
 
-                    int x = 0;
-#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
-                    // Same per-pixel operations as the scalar loop below. Rejected lanes
-                    // get weight +0.0f, which leaves both non-negative sums bit-identical
-                    // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
-                    // The vector accumulation is written as the same expressions as the
-                    // scalar one so the compiler contracts both the same way.
-                    {
-                        const int dm_all          = diff_max > UINT32_MAX;
-                        const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
-                        const uint32x4_t dm_mask  = vdupq_n_u32(dm_all ? UINT32_MAX : 0);
-                        const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
-                        const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
-                        const pixel *cmp_row      = compare + (y+dy)*bw + dx;
-                        float *sums               = (float *)(tmp_data + y*dst_w);
-
-                        for (; x + 4 <= dst_w; x += 4)
-                        {
-                            const uint32x4_t d = vaddq_u32(vsubq_u32(vsubq_u32(vld1q_u32(integral_ptr2 + x + n),
-                                                                               vld1q_u32(integral_ptr2 + x)),
-                                                                     vld1q_u32(integral_ptr1 + x + n)),
-                                                           vld1q_u32(integral_ptr1 + x));
-                            const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
-                            const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
-                            const uint32x4_t idx   = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
-
-                            float32x4_t w = vdupq_n_f32(0.0f);
-                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 0), w, 0);
-                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 1), w, 1);
-                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 2), w, 2);
-                            w = vld1q_lane_f32(exptable + vgetq_lane_u32(idx, 3), w, 3);
-                            w = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(w), valid));
-
-                            uint32_t c4;
-                            memcpy(&c4, cmp_row + x, sizeof(c4));
-                            const uint8x8_t   c8 = vreinterpret_u8_u32(vdup_n_u32(c4));
-                            const float32x4_t c  = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(c8))));
-
-                            float32x4x2_t s = vld2q_f32(sums + 2*x);
-                            s.val[0] += w;
-                            s.val[1] += w * c;
-                            vst2q_f32(sums + 2*x, s);
-                        }
-                        integral_ptr1 += x;
-                        integral_ptr2 += x;
-                    }
-#endif
-                    for (; x < dst_w; x++)
+                    for (int x = 0; x < dst_w; x++)
                     {
 
                         // Difference between patches
@@ -830,6 +968,10 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
 
     free(tmp_data);
     free(integral_mem);
+#if defined(NLMEANS_NEON_AVERAGE) && BIT_DEPTH == 8
+    free(colsum);
+    free(patch);
+#endif
 }
 
 #undef pixel_2
