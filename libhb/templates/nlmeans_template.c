@@ -714,6 +714,7 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                                    int y,
                                    int n,
                              const float *exptable,
+                             const uint8_t *exp_bytes,
                              const float  weight_fact_table,
                              const uint64_t diff_max)
 {
@@ -748,6 +749,58 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
         // scalar one so the compiler contracts both the same way.
         float *sums = (float *)row_sums;
         int x = 0;
+#if NLMEANS_EXPSIZE == 128
+        // 16 pixels at a time. The exptable lookup is done with byte-plane
+        // table lookups (exp_bytes[b][i] is byte b of exptable[i]) and zips
+        // that reassemble the exact float bit patterns, instead of four
+        // dependent per-lane loads per 4 pixels.
+        const uint8x16_t idx_hi_off = vdupq_n_u8(64);
+        for (; x + 16 <= dst_w; x += 16)
+        {
+            uint32x4_t valid[4], idx[4];
+            for (int k = 0; k < 4; k++)
+            {
+                uint32x4_t d = vld1q_u32(colsum + x + 4*k);
+                for (int j = 1; j < n; j++)
+                {
+                    d = vaddq_u32(d, vld1q_u32(colsum + x + 4*k + j));
+                }
+                valid[k] = vorrq_u32(vcltq_u32(d, dm), dm_mask);
+                const int32x4_t fidx = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
+                idx[k] = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
+            }
+            const uint8x16_t i8 = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(idx[0]), vmovn_u32(idx[1]))),
+                                              vmovn_u16(vcombine_u16(vmovn_u32(idx[2]), vmovn_u32(idx[3]))));
+            const uint8x16_t i8_hi = vsubq_u8(i8, idx_hi_off);
+            uint8x16_t b[4];
+            for (int k = 0; k < 4; k++)
+            {
+                b[k] = vqtbx4q_u8(vqtbl4q_u8(vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE), i8),
+                                  vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64), i8_hi);
+            }
+            const uint8x16x2_t z01 = vzipq_u8(b[0], b[1]);
+            const uint8x16x2_t z23 = vzipq_u8(b[2], b[3]);
+            const uint16x8x2_t wlo = vzipq_u16(vreinterpretq_u16_u8(z01.val[0]), vreinterpretq_u16_u8(z23.val[0]));
+            const uint16x8x2_t whi = vzipq_u16(vreinterpretq_u16_u8(z01.val[1]), vreinterpretq_u16_u8(z23.val[1]));
+            const uint32x4_t wbits[4] = { vreinterpretq_u32_u16(wlo.val[0]), vreinterpretq_u32_u16(wlo.val[1]),
+                                          vreinterpretq_u32_u16(whi.val[0]), vreinterpretq_u32_u16(whi.val[1]) };
+
+            const uint8x16_t c16  = vld1q_u8(cmp_row + x);
+            const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
+            const uint16x8_t c_hi = vmovl_high_u8(c16);
+            const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
+                                       vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
+
+            for (int k = 0; k < 4; k++)
+            {
+                const float32x4_t w = vreinterpretq_f32_u32(vandq_u32(wbits[k], valid[k]));
+                float32x4x2_t s = vld2q_f32(sums + 2*(x + 4*k));
+                s.val[0] += w;
+                s.val[1] += w * c[k];
+                vst2q_f32(sums + 2*(x + 4*k), s);
+            }
+        }
+#endif
         for (; x + 4 <= dst_w; x += 4)
         {
             uint32x4_t d = vld1q_u32(colsum + x);
@@ -812,18 +865,19 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
                                    int y,
                                    int n,
                              const float *exptable,
+                             const uint8_t *exp_bytes,
                              const float  weight_fact_table,
                              const uint64_t diff_max)
 {
     if (n == 7)
     {
         FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, 7,
-                                 exptable, weight_fact_table, diff_max);
+                                 exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else
     {
         FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, n,
-                                 exptable, weight_fact_table, diff_max);
+                                 exptable, exp_bytes, weight_fact_table, diff_max);
     }
 }
 
@@ -871,6 +925,18 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     }
     const pixel *src_pre = compare_pre[0];
 
+    // Byte planes of exptable for the table-lookup weight path
+    uint8_t exp_bytes[4 * NLMEANS_EXPSIZE];
+    for (int i = 0; i < NLMEANS_EXPSIZE; i++)
+    {
+        uint32_t bits;
+        memcpy(&bits, &exptable[i], sizeof(bits));
+        for (int k = 0; k < 4; k++)
+        {
+            exp_bytes[k*NLMEANS_EXPSIZE + i] = (uint8_t)(bits >> (8*k));
+        }
+    }
+
     struct PixelSum *row_sums = malloc(dst_w * sizeof(struct PixelSum));
     uint32_t *colsum = malloc((size_t)nframes * r * r * cols * sizeof(uint32_t));
 
@@ -902,7 +968,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                                            compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
                                            compare[f] + (y+dy)*bw + dx,
                                            bw, dst_w, y, n,
-                                           exptable, weight_fact_table, diff_max);
+                                           exptable, exp_bytes, weight_fact_table, diff_max);
                 }
             }
         }
