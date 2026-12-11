@@ -947,6 +947,73 @@ static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
     }
 }
 
+// Origin tuning for one row: the same double-precision expressions as the
+// generic code (float sums widened exactly, rounded back to float), 4 pixels
+// at a time instead of the compiler's byte-lane shuffles.
+static void FUNC(nlmeans_origin_row_neon)(struct PixelSum *row_sums,
+                                    const pixel *src_row,
+                                          int dst_w,
+                                          double origin_tune)
+{
+    float *sums = (float *)row_sums;
+    const float64x2_t ot = vdupq_n_f64(origin_tune);
+    int x = 0;
+    for (; x + 4 <= dst_w; x += 4)
+    {
+        uint32_t s4;
+        memcpy(&s4, src_row + x, sizeof(s4));
+        const uint32x4_t s32  = vmovl_u16(vget_low_u16(vmovl_u8(vreinterpret_u8_u32(vdup_n_u32(s4)))));
+        const float64x2_t c_lo = vcvtq_f64_u64(vmovl_u32(vget_low_u32(s32)));
+        const float64x2_t c_hi = vcvtq_f64_u64(vmovl_high_u32(s32));
+
+        float32x4x2_t s = vld2q_f32(sums + 2*x);
+        float64x2_t w_lo = vcvt_f64_f32(vget_low_f32(s.val[0]));
+        float64x2_t w_hi = vcvt_high_f64_f32(s.val[0]);
+        float64x2_t p_lo = vcvt_f64_f32(vget_low_f32(s.val[1]));
+        float64x2_t p_hi = vcvt_high_f64_f32(s.val[1]);
+        w_lo += ot;
+        w_hi += ot;
+        p_lo += ot * c_lo;
+        p_hi += ot * c_hi;
+        s.val[0] = vcvt_high_f32_f64(vcvt_f32_f64(w_lo), w_hi);
+        s.val[1] = vcvt_high_f32_f64(vcvt_f32_f64(p_lo), p_hi);
+        vst2q_f32(sums + 2*x, s);
+    }
+    for (; x < dst_w; x++)
+    {
+        row_sums[x].weight_sum += origin_tune;
+        row_sums[x].pixel_sum  += origin_tune * src_row[x];
+    }
+}
+
+// Final division and copy for one row. fcvtzs + narrowing gives the same
+// byte as the scalar float-to-pixel conversion for the in-range averages
+// (0..255) this produces, including 0 for a 0/0 NaN.
+static void FUNC(nlmeans_store_row_neon)(pixel *dst_row,
+                                   const struct PixelSum *row_sums,
+                                   const pixel *src_row,
+                                         int dst_w)
+{
+    const float *sums = (const float *)row_sums;
+    int x = 0;
+    for (; x + 8 <= dst_w; x += 8)
+    {
+        const float32x4x2_t a = vld2q_f32(sums + 2*x);
+        const float32x4x2_t b = vld2q_f32(sums + 2*x + 8);
+        const int32x4_t ra = vcvtq_s32_f32(vdivq_f32(a.val[1], a.val[0]));
+        const int32x4_t rb = vcvtq_s32_f32(vdivq_f32(b.val[1], b.val[0]));
+        const uint8x8_t r8 = vmovn_u16(vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(ra)),
+                                                    vmovn_u32(vreinterpretq_u32_s32(rb))));
+        vst1_u8(dst_row + x, vbsl_u8(vceqz_u8(r8), vld1_u8(src_row + x), r8));
+    }
+    pixel result;
+    for (; x < dst_w; x++)
+    {
+        result = (pixel)(row_sums[x].pixel_sum / row_sums[x].weight_sum);
+        dst_row[x] = result ? result : src_row[x];
+    }
+}
+
 // Row-major variant of nlmeans_plane. Each output pixel receives exactly the
 // same contributions in the same (frame, dy, dx) order as the generic code,
 // but all displacements are applied to one row before moving to the next, so
@@ -1065,11 +1132,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                     // Apply special weight tuning to origin patch
                     if (dx == 0 && dy == 0 && f == 0)
                     {
-                        for (int x = 0; x < dst_w; x++)
-                        {
-                            row_sums[x].weight_sum += origin_tune;
-                            row_sums[x].pixel_sum  += origin_tune * src[y*bw + x];
-                        }
+                        FUNC(nlmeans_origin_row_neon)(row_sums, src + y*bw, dst_w, origin_tune);
                         continue;
                     }
 
@@ -1103,12 +1166,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         }
 
         // Copy row without border
-        pixel result;
-        for (int x = 0; x < dst_w; x++)
-        {
-            result = (pixel)(row_sums[x].pixel_sum / row_sums[x].weight_sum);
-            *(dst + y*dst_s + x) = result ? result : *(src + y*bw + x);
-        }
+        FUNC(nlmeans_store_row_neon)(dst + y*dst_s, row_sums, src + y*bw, dst_w);
     }
 
     free(row_sums);
