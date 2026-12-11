@@ -697,6 +697,37 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
     }
 }
 
+// n-tap horizontal sums of the column sums for 16 consecutive outputs:
+// d[k] lane i = cs[4k+i] + ... + cs[4k+i+n-1] (exact uint32 sums, any order).
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_hsum16_neon)(uint32x4_t d[4], const uint32_t *cs, int n)
+{
+    if (n == 7)
+    {
+        // Pair sums t at offsets 0, 4, .. 16 (offsets 2, 6, .. 14 via vext):
+        // P[o] = t[o] + t[o+2] + t[o+4] + cs[o+6]. Reads stay within cs[0..21].
+        uint32x4_t t[5];
+        for (int k = 0; k < 5; k++)
+        {
+            t[k] = vaddq_u32(vld1q_u32(cs + 4*k), vld1q_u32(cs + 4*k + 1));
+        }
+        for (int k = 0; k < 4; k++)
+        {
+            const uint32x4_t t_mid = vextq_u32(t[k], t[k+1], 2);
+            d[k] = vaddq_u32(vaddq_u32(t[k], t_mid), vaddq_u32(t[k+1], vld1q_u32(cs + 4*k + 6)));
+        }
+        return;
+    }
+    for (int k = 0; k < 4; k++)
+    {
+        d[k] = vld1q_u32(cs + 4*k);
+        for (int j = 1; j < n; j++)
+        {
+            d[k] = vaddq_u32(d[k], vld1q_u32(cs + 4*k + j));
+        }
+    }
+}
+
 // Equivalent of build_integral + the scalar averaging loop for one displacement
 // and one output row y. Patch sums are computed as separable box sums (column
 // sums slid down one row at a time, then an n-tap horizontal sum). They equal
@@ -759,14 +790,11 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
         const uint8x16_t idx_hi_off = vdupq_n_u8(64);
         for (; x + 16 <= dst_w; x += 16)
         {
-            uint32x4_t valid[4], idx[4];
+            uint32x4_t valid[4], idx[4], dsum[4];
+            FUNC(nlmeans_hsum16_neon)(dsum, colsum + x, n);
             for (int k = 0; k < 4; k++)
             {
-                uint32x4_t d = vld1q_u32(colsum + x + 4*k);
-                for (int j = 1; j < n; j++)
-                {
-                    d = vaddq_u32(d, vld1q_u32(colsum + x + 4*k + j));
-                }
+                const uint32x4_t d = dsum[k];
                 valid[k] = vorrq_u32(vcltq_u32(d, dm), dm_mask);
                 const int32x4_t fidx = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
                 idx[k] = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
