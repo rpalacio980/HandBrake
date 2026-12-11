@@ -697,6 +697,69 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
     }
 }
 
+#if NLMEANS_EXPSIZE == 128
+// exptable indices of 16 pixels as bytes. Rejected lanes (diff >= diff_max)
+// get index NLMEANS_EXPSIZE - 1, whose entry nlmeans_init always sets to 0,
+// so their weight is +0.0f exactly as with the explicit mask.
+static inline __attribute__((always_inline))
+uint8x16_t FUNC(nlmeans_idx16_neon)(const uint32_t *cs,
+                                    int n,
+                                    uint32x4_t dm,
+                                    uint32x4_t dm_mask,
+                                    uint32x4_t idx_max,
+                                    float32x4_t wft)
+{
+    uint32x4_t idx[4];
+    for (int k = 0; k < 4; k++)
+    {
+        uint32x4_t d = vld1q_u32(cs + 4*k);
+        for (int j = 1; j < n; j++)
+        {
+            d = vaddq_u32(d, vld1q_u32(cs + 4*k + j));
+        }
+        const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
+        const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
+        idx[k] = vorrq_u32(vminq_u32(vreinterpretq_u32_s32(fidx), idx_max),
+                           vbicq_u32(idx_max, valid));
+    }
+    return vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(idx[0]), vmovn_u32(idx[1]))),
+                       vmovn_u16(vcombine_u16(vmovn_u32(idx[2]), vmovn_u32(idx[3]))));
+}
+
+// Reassembles 16 exact exptable float bit patterns from their 4 byte planes.
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_zip_bytes_neon)(const uint8x16_t b[4], uint32x4_t wbits[4])
+{
+    const uint8x16x2_t z01 = vzipq_u8(b[0], b[1]);
+    const uint8x16x2_t z23 = vzipq_u8(b[2], b[3]);
+    const uint16x8x2_t wlo = vzipq_u16(vreinterpretq_u16_u8(z01.val[0]), vreinterpretq_u16_u8(z23.val[0]));
+    const uint16x8x2_t whi = vzipq_u16(vreinterpretq_u16_u8(z01.val[1]), vreinterpretq_u16_u8(z23.val[1]));
+    wbits[0] = vreinterpretq_u32_u16(wlo.val[0]);
+    wbits[1] = vreinterpretq_u32_u16(wlo.val[1]);
+    wbits[2] = vreinterpretq_u32_u16(whi.val[0]);
+    wbits[3] = vreinterpretq_u32_u16(whi.val[1]);
+}
+
+// Same per-pixel accumulation expressions as the scalar loop.
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_acc16_neon)(float *sums, const pixel *cmp, const uint32x4_t wbits[4])
+{
+    const uint8x16_t c16  = vld1q_u8(cmp);
+    const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
+    const uint16x8_t c_hi = vmovl_high_u8(c16);
+    const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
+                               vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
+    for (int k = 0; k < 4; k++)
+    {
+        const float32x4_t w = vreinterpretq_f32_u32(wbits[k]);
+        float32x4x2_t s = vld2q_f32(sums + 8*k);
+        s.val[0] += w;
+        s.val[1] += w * c[k];
+        vst2q_f32(sums + 8*k, s);
+    }
+}
+#endif
+
 // Equivalent of build_integral + the scalar averaging loop for one displacement
 // and one output row y. Patch sums are computed as separable box sums (column
 // sums slid down one row at a time, then an n-tap horizontal sum). They equal
@@ -752,27 +815,47 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
         float *sums = (float *)row_sums;
         int x = 0;
 #if NLMEANS_EXPSIZE == 128
-        // 16 pixels at a time. The exptable lookup is done with byte-plane
+        // 32, then 16 pixels at a time. The exptable lookup is done with byte-plane
         // table lookups (exp_bytes[b][i] is byte b of exptable[i]) and zips
         // that reassemble the exact float bit patterns, instead of four
         // dependent per-lane loads per 4 pixels.
         const uint8x16_t idx_hi_off = vdupq_n_u8(64);
-        for (; x + 16 <= dst_w; x += 16)
+        // 32 pixels at a time: each 4-register table group is loaded once
+        // and used for two 16-pixel lookups.
+        for (; x + 32 <= dst_w; x += 32)
         {
-            uint32x4_t valid[4], idx[4];
+            const uint8x16_t ia = FUNC(nlmeans_idx16_neon)(colsum + x,      n, dm, dm_mask, idx_max, wft);
+            const uint8x16_t ib = FUNC(nlmeans_idx16_neon)(colsum + x + 16, n, dm, dm_mask, idx_max, wft);
+            const uint8x16_t ia_hi = vsubq_u8(ia, idx_hi_off);
+            const uint8x16_t ib_hi = vsubq_u8(ib, idx_hi_off);
+            uint8x16_t ba[4], bb[4];
             for (int k = 0; k < 4; k++)
             {
-                uint32x4_t d = vld1q_u32(colsum + x + 4*k);
-                for (int j = 1; j < n; j++)
-                {
-                    d = vaddq_u32(d, vld1q_u32(colsum + x + 4*k + j));
-                }
-                valid[k] = vorrq_u32(vcltq_u32(d, dm), dm_mask);
-                const int32x4_t fidx = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
-                idx[k] = vminq_u32(vreinterpretq_u32_s32(fidx), idx_max);
+                const uint8x16x4_t tlo = vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE);
+                ba[k] = vqtbl4q_u8(tlo, ia);
+                bb[k] = vqtbl4q_u8(tlo, ib);
+                const uint8x16x4_t thi = vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64);
+                ba[k] = vqtbx4q_u8(ba[k], thi, ia_hi);
+                bb[k] = vqtbx4q_u8(bb[k], thi, ib_hi);
             }
-            const uint8x16_t i8 = vcombine_u8(vmovn_u16(vcombine_u16(vmovn_u32(idx[0]), vmovn_u32(idx[1]))),
-                                              vmovn_u16(vcombine_u16(vmovn_u32(idx[2]), vmovn_u32(idx[3]))));
+            uint32x4_t wa[4], wb[4];
+            FUNC(nlmeans_zip_bytes_neon)(ba, wa);
+            FUNC(nlmeans_zip_bytes_neon)(bb, wb);
+            if (wout)
+            {
+                for (int k = 0; k < 4; k++)
+                {
+                    vst1q_f32(wout + x + 4*k,      vreinterpretq_f32_u32(wa[k]));
+                    vst1q_f32(wout + x + 16 + 4*k, vreinterpretq_f32_u32(wb[k]));
+                }
+                continue;
+            }
+            FUNC(nlmeans_acc16_neon)(sums + 2*x,        cmp_row + x,      wa);
+            FUNC(nlmeans_acc16_neon)(sums + 2*(x + 16), cmp_row + x + 16, wb);
+        }
+        for (; x + 16 <= dst_w; x += 16)
+        {
+            const uint8x16_t i8    = FUNC(nlmeans_idx16_neon)(colsum + x, n, dm, dm_mask, idx_max, wft);
             const uint8x16_t i8_hi = vsubq_u8(i8, idx_hi_off);
             uint8x16_t b[4];
             for (int k = 0; k < 4; k++)
@@ -780,35 +863,17 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                 b[k] = vqtbx4q_u8(vqtbl4q_u8(vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE), i8),
                                   vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64), i8_hi);
             }
-            const uint8x16x2_t z01 = vzipq_u8(b[0], b[1]);
-            const uint8x16x2_t z23 = vzipq_u8(b[2], b[3]);
-            const uint16x8x2_t wlo = vzipq_u16(vreinterpretq_u16_u8(z01.val[0]), vreinterpretq_u16_u8(z23.val[0]));
-            const uint16x8x2_t whi = vzipq_u16(vreinterpretq_u16_u8(z01.val[1]), vreinterpretq_u16_u8(z23.val[1]));
-            const uint32x4_t wbits[4] = { vreinterpretq_u32_u16(wlo.val[0]), vreinterpretq_u32_u16(wlo.val[1]),
-                                          vreinterpretq_u32_u16(whi.val[0]), vreinterpretq_u32_u16(whi.val[1]) };
+            uint32x4_t wbits[4];
+            FUNC(nlmeans_zip_bytes_neon)(b, wbits);
             if (wout)
             {
                 for (int k = 0; k < 4; k++)
                 {
-                    vst1q_f32(wout + x + 4*k, vreinterpretq_f32_u32(vandq_u32(wbits[k], valid[k])));
+                    vst1q_f32(wout + x + 4*k, vreinterpretq_f32_u32(wbits[k]));
                 }
                 continue;
             }
-
-            const uint8x16_t c16  = vld1q_u8(cmp_row + x);
-            const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
-            const uint16x8_t c_hi = vmovl_high_u8(c16);
-            const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
-                                       vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
-
-            for (int k = 0; k < 4; k++)
-            {
-                const float32x4_t w = vreinterpretq_f32_u32(vandq_u32(wbits[k], valid[k]));
-                float32x4x2_t s = vld2q_f32(sums + 2*(x + 4*k));
-                s.val[0] += w;
-                s.val[1] += w * c[k];
-                vst2q_f32(sums + 2*(x + 4*k), s);
-            }
+            FUNC(nlmeans_acc16_neon)(sums + 2*x, cmp_row + x, wbits);
         }
 #endif
         for (; x + 4 <= dst_w; x += 4)
