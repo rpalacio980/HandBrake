@@ -697,63 +697,69 @@ static void FUNC(nlmeans_colsum_row)(uint32_t *colsum,
     }
 }
 
-// Equivalent of build_integral + the scalar averaging loop for one displacement
-// and one output row y. Patch sums are computed as separable box sums (column
-// sums slid down one row at a time, then an n-tap horizontal sum). They equal
-// the integral-image patch differences exactly, because both are the same
-// integer sum below 2^32. The per-pixel weight lookup and float accumulation
-// are unchanged.
+// Accumulates all displacements for one output row. Patch sums are separable
+// box sums: each displacement keeps sliding column sums (colsums[k]) and the
+// n-tap horizontal sum is taken here. They equal the integral-image patch
+// differences exactly, because both are the same integer sum below 2^32.
+// Per pixel, contributions are added in the original (frame, dy, dx) order
+// with the original expressions, but the sums of each group of 4 pixels stay
+// in registers across all displacements instead of being reloaded and stored
+// once per displacement.
 static inline __attribute__((always_inline))
-void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
-                                   uint32_t *colsum,
-                             const pixel *p1,
-                             const pixel *p2,
-                             const pixel *cmp_row,
-                                   int bw,
-                                   int dst_w,
-                                   int y,
-                                   int n,
-                             const float *exptable,
-                             const float  weight_fact_table,
-                             const uint64_t diff_max)
+void FUNC(nlmeans_accumulate_row_neon_n)(struct PixelSum *row_sums,
+                                         uint32_t * const *colsums,
+                                         const pixel * const *cmp_rows,
+                                         int ndisp,
+                                         int origin_disp,
+                                         const pixel *src_row,
+                                         int dst_w,
+                                         int n,
+                                         double origin_tune,
+                                         const float *exptable,
+                                         const float  weight_fact_table,
+                                         const uint64_t diff_max)
 {
-    const int cols = dst_w + n - 1;
-
     const int dm_all          = diff_max > UINT32_MAX;
     const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
     const uint32x4_t dm_mask  = vdupq_n_u32(dm_all ? UINT32_MAX : 0);
     const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
     const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
 
-    if (y == 0)
+    // Same per-pixel operations as the scalar loop below. Rejected lanes
+    // get weight +0.0f, which leaves both non-negative sums bit-identical
+    // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
+    // The vector accumulation is written as the same expressions as the
+    // scalar one so the compiler contracts both the same way.
+    int x = 0;
+    for (; x + 4 <= dst_w; x += 4)
     {
-        memset(colsum, 0, cols * sizeof(uint32_t));
-        for (int k = 0; k < n; k++)
-        {
-            FUNC(nlmeans_colsum_row)(colsum, cols, p1 + k*bw, p2 + k*bw, NULL, NULL);
-        }
-    }
-    else
-    {
-        FUNC(nlmeans_colsum_row)(colsum, cols,
-                                 p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
-                                 p1 + (y  -1)*bw, p2 + (y  -1)*bw);
-    }
+        float32x4_t ws = vdupq_n_f32(0.0f);
+        float32x4_t ps = vdupq_n_f32(0.0f);
 
-    {
-        // Same per-pixel operations as the scalar loop below. Rejected lanes
-        // get weight +0.0f, which leaves both non-negative sums bit-identical
-        // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
-        // The vector accumulation is written as the same expressions as the
-        // scalar one so the compiler contracts both the same way.
-        float *sums = (float *)row_sums;
-        int x = 0;
-        for (; x + 4 <= dst_w; x += 4)
+        for (int k = 0; k < ndisp; k++)
         {
-            uint32x4_t d = vld1q_u32(colsum + x);
+            if (k == origin_disp)
+            {
+                // Apply special weight tuning to origin patch (scalar, as before)
+                struct PixelSum o[4];
+                float32x4x2_t t = { { ws, ps } };
+                vst2q_f32((float *)o, t);
+                for (int i = 0; i < 4; i++)
+                {
+                    o[i].weight_sum += origin_tune;
+                    o[i].pixel_sum  += origin_tune * src_row[x + i];
+                }
+                t  = vld2q_f32((const float *)o);
+                ws = t.val[0];
+                ps = t.val[1];
+                continue;
+            }
+
+            const uint32_t *cs = colsums[k] + x;
+            uint32x4_t d = vld1q_u32(cs);
             for (int j = 1; j < n; j++)
             {
-                d = vaddq_u32(d, vld1q_u32(colsum + x + j));
+                d = vaddq_u32(d, vld1q_u32(cs + j));
             }
             const uint32x4_t valid = vorrq_u32(vcltq_u32(d, dm), dm_mask);
             const int32x4_t  fidx  = vcvtq_s32_f32(vmulq_f32(vcvtq_f32_u32(d), wft));
@@ -767,21 +773,34 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
             w = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(w), valid));
 
             uint32_t c4;
-            memcpy(&c4, cmp_row + x, sizeof(c4));
+            memcpy(&c4, cmp_rows[k] + x, sizeof(c4));
             const uint8x8_t   c8 = vreinterpret_u8_u32(vdup_n_u32(c4));
             const float32x4_t c  = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(c8))));
 
-            float32x4x2_t s = vld2q_f32(sums + 2*x);
-            s.val[0] += w;
-            s.val[1] += w * c;
-            vst2q_f32(sums + 2*x, s);
+            ws += w;
+            ps += w * c;
         }
-        for (; x < dst_w; x++)
+
+        float32x4x2_t t = { { ws, ps } };
+        vst2q_f32((float *)(row_sums + x), t);
+    }
+    for (; x < dst_w; x++)
+    {
+        struct PixelSum s = { 0.0f, 0.0f };
+
+        for (int k = 0; k < ndisp; k++)
         {
+            if (k == origin_disp)
+            {
+                s.weight_sum += origin_tune;
+                s.pixel_sum  += origin_tune * src_row[x];
+                continue;
+            }
+
             integral_pixel diff = 0;
             for (int j = 0; j < n; j++)
             {
-                diff += colsum[x + j];
+                diff += colsums[k][x + j];
             }
 
             if (diff < diff_max)
@@ -792,48 +811,50 @@ void FUNC(nlmeans_row_neon_n)(struct PixelSum *row_sums,
                 {
                     const float weight = exptable[diffidx];
 
-                    row_sums[x].weight_sum += weight;
-                    row_sums[x].pixel_sum  += weight * cmp_row[x];
+                    s.weight_sum += weight;
+                    s.pixel_sum  += weight * cmp_rows[k][x];
                 }
             }
         }
+
+        row_sums[x] = s;
     }
 }
 
 // The patch size is a compile-time constant for the common 7x7 case, so the
 // horizontal box sum is fully unrolled there.
-static void FUNC(nlmeans_row_neon)(struct PixelSum *row_sums,
-                                   uint32_t *colsum,
-                             const pixel *p1,
-                             const pixel *p2,
-                             const pixel *cmp_row,
-                                   int bw,
-                                   int dst_w,
-                                   int y,
-                                   int n,
-                             const float *exptable,
-                             const float  weight_fact_table,
-                             const uint64_t diff_max)
+static void FUNC(nlmeans_accumulate_row_neon)(struct PixelSum *row_sums,
+                                              uint32_t * const *colsums,
+                                              const pixel * const *cmp_rows,
+                                              int ndisp,
+                                              int origin_disp,
+                                              const pixel *src_row,
+                                              int dst_w,
+                                              int n,
+                                              double origin_tune,
+                                              const float *exptable,
+                                              const float  weight_fact_table,
+                                              const uint64_t diff_max)
 {
     if (n == 7)
     {
-        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, 7,
-                                 exptable, weight_fact_table, diff_max);
+        FUNC(nlmeans_accumulate_row_neon_n)(row_sums, colsums, cmp_rows, ndisp, origin_disp,
+                                            src_row, dst_w, 7, origin_tune,
+                                            exptable, weight_fact_table, diff_max);
     }
     else
     {
-        FUNC(nlmeans_row_neon_n)(row_sums, colsum, p1, p2, cmp_row, bw, dst_w, y, n,
-                                 exptable, weight_fact_table, diff_max);
+        FUNC(nlmeans_accumulate_row_neon_n)(row_sums, colsums, cmp_rows, ndisp, origin_disp,
+                                            src_row, dst_w, n, origin_tune,
+                                            exptable, weight_fact_table, diff_max);
     }
 }
 
 // Row-major variant of nlmeans_plane. Each output pixel receives exactly the
 // same contributions in the same (frame, dy, dx) order as the generic code,
 // but all displacements are applied to one row before moving to the next, so
-// the pixel sums only need a single L1-resident row instead of a full-frame
-// array that is streamed through 17 times. Each displacement keeps its own
-// sliding column sums. Prefiltering is done for all frames up front, in the
-// same frame order; it only depends on the input frames.
+// no full-frame intermediate arrays are needed. Prefiltering is done for all
+// frames up front, in the same frame order; it only depends on the input frames.
 static void FUNC(nlmeans_plane_neon)(Frame *frame,
                                      int slot,
                                      int frame_pool_size,
@@ -859,6 +880,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     const int border = frame[slot].plane[plane].border;
     const int bw     = w + 2 * border;
     const int cols   = dst_w + n - 1;
+    const int ndisp  = nframes * r * r;
 
     const pixel *compare[NLMEANS_FRAMES_MAX];
     const pixel *compare_pre[NLMEANS_FRAMES_MAX];
@@ -870,42 +892,64 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         compare_pre[f] = f_frame->plane[plane].image_pre;
     }
     const pixel *src_pre = compare_pre[0];
+    const pixel *p1      = src_pre + (-n_half)*bw - n_half;
 
     struct PixelSum *row_sums = malloc(dst_w * sizeof(struct PixelSum));
-    uint32_t *colsum = malloc((size_t)nframes * r * r * cols * sizeof(uint32_t));
+    uint32_t *colsum          = malloc((size_t)ndisp * cols * sizeof(uint32_t));
+    uint32_t **colsums        = malloc(ndisp * sizeof(uint32_t *));
+    const pixel **p2s         = malloc(ndisp * sizeof(const pixel *));
+    const pixel **cmp_bases   = malloc(ndisp * sizeof(const pixel *));
+    const pixel **cmp_rows    = malloc(ndisp * sizeof(const pixel *));
+    int origin_disp = -1;
+
+    int disp = 0;
+    for (int f = 0; f < nframes; f++)
+    {
+        for (int dy = -r_half; dy <= r_half; dy++)
+        {
+            for (int dx = -r_half; dx <= r_half; dx++, disp++)
+            {
+                if (dx == 0 && dy == 0 && f == 0)
+                {
+                    origin_disp = disp;
+                }
+                colsums[disp]   = colsum + (size_t)disp * cols;
+                p2s[disp]       = compare_pre[f] + (-n_half + dy)*bw - n_half + dx;
+                cmp_bases[disp] = compare[f] + dy*bw + dx;
+            }
+        }
+    }
 
     for (int y = 0; y < dst_h; y++)
     {
-        memset(row_sums, 0, dst_w * sizeof(struct PixelSum));
-
-        int disp = 0;
-        for (int f = 0; f < nframes; f++)
+        for (int k = 0; k < ndisp; k++)
         {
-            for (int dy = -r_half; dy <= r_half; dy++)
+            cmp_rows[k] = cmp_bases[k] + y*bw;
+            if (k == origin_disp)
             {
-                for (int dx = -r_half; dx <= r_half; dx++, disp++)
-                {
-                    // Apply special weight tuning to origin patch
-                    if (dx == 0 && dy == 0 && f == 0)
-                    {
-                        for (int x = 0; x < dst_w; x++)
-                        {
-                            row_sums[x].weight_sum += origin_tune;
-                            row_sums[x].pixel_sum  += origin_tune * src[y*bw + x];
-                        }
-                        continue;
-                    }
+                continue;
+            }
 
-                    FUNC(nlmeans_row_neon)(row_sums,
-                                           colsum + (size_t)disp * cols,
-                                           src_pre        + (-n_half     )*bw - n_half,
-                                           compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
-                                           compare[f] + (y+dy)*bw + dx,
-                                           bw, dst_w, y, n,
-                                           exptable, weight_fact_table, diff_max);
+            const pixel *p2 = p2s[k];
+            if (y == 0)
+            {
+                memset(colsums[k], 0, cols * sizeof(uint32_t));
+                for (int j = 0; j < n; j++)
+                {
+                    FUNC(nlmeans_colsum_row)(colsums[k], cols, p1 + j*bw, p2 + j*bw, NULL, NULL);
                 }
             }
+            else
+            {
+                FUNC(nlmeans_colsum_row)(colsums[k], cols,
+                                         p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
+                                         p1 + (y  -1)*bw, p2 + (y  -1)*bw);
+            }
         }
+
+        FUNC(nlmeans_accumulate_row_neon)(row_sums, colsums, cmp_rows, ndisp, origin_disp,
+                                          src + y*bw, dst_w, n, origin_tune,
+                                          exptable, weight_fact_table, diff_max);
 
         // Copy row without border
         pixel result;
@@ -918,6 +962,10 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
 
     free(row_sums);
     free(colsum);
+    free(colsums);
+    free(p2s);
+    free(cmp_bases);
+    free(cmp_rows);
 }
 #endif
 
