@@ -1003,6 +1003,62 @@ static void FUNC(nlmeans_accumulate_w_neon)(float *ws,
     }
 }
 
+// Accumulates cnt consecutive rows of precomputed weights in one pass: the
+// row sums are loaded and stored once per 16 pixels instead of once per
+// displacement. Each pixel receives the same contributions in the same
+// order, with the same expressions as nlmeans_accumulate_w_neon.
+static void FUNC(nlmeans_accumulate_wn_neon)(float *ws,
+                                             float *ps,
+                                       const float * const *wrow,
+                                       const pixel * const *cmp_row,
+                                             int cnt,
+                                             int dst_w)
+{
+    if (cnt == 1)
+    {
+        FUNC(nlmeans_accumulate_w_neon)(ws, ps, wrow[0], cmp_row[0], dst_w);
+        return;
+    }
+    int x = 0;
+    for (; x + 16 <= dst_w; x += 16)
+    {
+        float32x4_t sw[4], sp[4];
+        for (int k = 0; k < 4; k++)
+        {
+            sw[k] = vld1q_f32(ws + x + 4*k);
+            sp[k] = vld1q_f32(ps + x + 4*k);
+        }
+        for (int i = 0; i < cnt; i++)
+        {
+            const uint8x16_t c16  = vld1q_u8(cmp_row[i] + x);
+            const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
+            const uint16x8_t c_hi = vmovl_high_u8(c16);
+            const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
+                                       vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
+            for (int k = 0; k < 4; k++)
+            {
+                const float32x4_t w = vld1q_f32(wrow[i] + x + 4*k);
+                sw[k] += w;
+                sp[k] += w * c[k];
+            }
+        }
+        for (int k = 0; k < 4; k++)
+        {
+            vst1q_f32(ws + x + 4*k, sw[k]);
+            vst1q_f32(ps + x + 4*k, sp[k]);
+        }
+    }
+    for (; x < dst_w; x++)
+    {
+        for (int i = 0; i < cnt; i++)
+        {
+            const float weight = wrow[i][x];
+            ws[x] += weight;
+            ps[x] += weight * cmp_row[i][x];
+        }
+    }
+}
+
 // The patch size is a compile-time constant for the common 7x7 case, so the
 // horizontal box sum is fully unrolled there.
 static void FUNC(nlmeans_row_neon)(float *ws,
@@ -1124,6 +1180,8 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     const int wrows   = r_half + 1;
     const int nprim   = sym ? (r*r - 1) / 2 : 0;
     float *wring = sym ? malloc((size_t)nprim * wrows * wstride * sizeof(float)) : NULL;
+    const float **pend_w = malloc((size_t)r * r * sizeof(*pend_w));
+    const pixel **pend_c = malloc((size_t)r * r * sizeof(*pend_c));
 
     for (int y = sym ? -r_half : 0; y < dst_h; y++)
     {
@@ -1158,6 +1216,9 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
 
         memset(ws, 0, 2 * (size_t)dst_w * sizeof(float));
 
+        // Consecutive precomputed-weight displacements are queued and
+        // accumulated together, in order, before the next other contribution.
+        int npend = 0;
         int disp = 0;
         for (int f = 0; f < nframes; f++)
         {
@@ -1165,6 +1226,12 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
             {
                 for (int dx = -r_half; dx <= r_half; dx++, disp++)
                 {
+                    if (npend && (!sym || f != 0 || (dx == 0 && dy == 0)))
+                    {
+                        FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
+                        npend = 0;
+                    }
+
                     // Apply special weight tuning to origin patch
                     if (dx == 0 && dy == 0 && f == 0)
                     {
@@ -1186,10 +1253,9 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                         const int wx   = prim ? 0 : dx;
                         const int pi   = pdy == 0 ? pdx - 1 : r_half + (pdy - 1) * r + pdx + r_half;
                         const int slot_w = ((wy % wrows) + wrows) % wrows;
-                        FUNC(nlmeans_accumulate_w_neon)(ws, ps,
-                                                        wring + ((size_t)pi * wrows + slot_w) * wstride + r_half + wx,
-                                                        compare[0] + (y+dy)*bw + dx,
-                                                        dst_w);
+                        pend_w[npend] = wring + ((size_t)pi * wrows + slot_w) * wstride + r_half + wx;
+                        pend_c[npend] = compare[0] + (y+dy)*bw + dx;
+                        npend++;
                         continue;
                     }
 
@@ -1204,6 +1270,10 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                 }
             }
         }
+        if (npend)
+        {
+            FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
+        }
 
         // Copy row without border
         pixel result;
@@ -1217,6 +1287,8 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     free(ws);
     free(colsum);
     free(wring);
+    free(pend_w);
+    free(pend_c);
 }
 #endif
 
