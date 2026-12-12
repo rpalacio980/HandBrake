@@ -769,6 +769,33 @@ void FUNC(nlmeans_acc16_neon)(float *ws, float *ps, const pixel *cmp, const uint
 }
 #endif
 
+// Brings the sliding column sums of one displacement to output row y.
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_colsum_advance)(uint32_t *colsum,
+                                  int cols,
+                            const pixel *p1,
+                            const pixel *p2,
+                                  int bw,
+                                  int y,
+                                  int init,
+                                  int n)
+{
+    if (init)
+    {
+        memset(colsum, 0, cols * sizeof(uint32_t));
+        for (int k = 0; k < n; k++)
+        {
+            FUNC(nlmeans_colsum_row)(colsum, cols, p1 + (y+k)*bw, p2 + (y+k)*bw, NULL, NULL);
+        }
+    }
+    else
+    {
+        FUNC(nlmeans_colsum_row)(colsum, cols,
+                                 p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
+                                 p1 + (y  -1)*bw, p2 + (y  -1)*bw);
+    }
+}
+
 // Equivalent of build_integral + the scalar averaging loop for one displacement
 // and one output row y. Patch sums are computed as separable box sums (column
 // sums slid down one row at a time, then an n-tap horizontal sum). They equal
@@ -789,6 +816,8 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
                                    int init,
                                    int n,
                                    int masked,
+                                   int advance,
+                                   int x_start,
                              const float *exptable,
                              const uint8_t *exp_bytes,
                              const float  weight_fact_table,
@@ -802,19 +831,11 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
     const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
     const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
 
-    if (init)
+    // !advance: the caller already advanced the column sums and handled the
+    // pixels before x_start.
+    if (advance)
     {
-        memset(colsum, 0, cols * sizeof(uint32_t));
-        for (int k = 0; k < n; k++)
-        {
-            FUNC(nlmeans_colsum_row)(colsum, cols, p1 + (y+k)*bw, p2 + (y+k)*bw, NULL, NULL);
-        }
-    }
-    else
-    {
-        FUNC(nlmeans_colsum_row)(colsum, cols,
-                                 p1 + (y+n-1)*bw, p2 + (y+n-1)*bw,
-                                 p1 + (y  -1)*bw, p2 + (y  -1)*bw);
+        FUNC(nlmeans_colsum_advance)(colsum, cols, p1, p2, bw, y, init, n);
     }
 
     {
@@ -823,7 +844,7 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
         // (s + 0 == s, and s + 0 * c == s with or without FMA contraction).
         // The vector accumulation is written as the same expressions as the
         // scalar one so the compiler contracts both the same way.
-        int x = 0;
+        int x = x_start;
 #if NLMEANS_EXPSIZE == 128
         // 32, then 16 pixels at a time. The exptable lookup is done with byte-plane
         // table lookups (exp_bytes[b][i] is byte b of exptable[i]) and zips
@@ -1088,20 +1109,159 @@ static void FUNC(nlmeans_row_neon)(float *ws,
                        !((float)(uint32_t)diff_max * weight_fact_table >= (float)(NLMEANS_EXPSIZE - 1));
     if (n == 7 && !masked)
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 0,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 0, 1, 0,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else if (n == 7)
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 1,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 1, 1, 0,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, n, 1,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, n, 1, 1, 0,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
 }
+
+#if NLMEANS_EXPSIZE == 128
+// Two consecutive displacements a then b in one pass: both lookups share
+// each byte-plane table load, and the row sums are loaded and stored once.
+// Each pixel receives a's contribution and then b's, with the same
+// expressions as nlmeans_acc16_neon. Remaining pixels go through the
+// single-displacement code, a then b.
+static inline __attribute__((always_inline))
+void FUNC(nlmeans_row2_neon_n)(float *ws,
+                               float *ps,
+                               uint32_t *csa,
+                         const pixel *p1a,
+                         const pixel *p2a,
+                         const pixel *cmpa,
+                               uint32_t *csb,
+                         const pixel *p1b,
+                         const pixel *p2b,
+                         const pixel *cmpb,
+                               int bw,
+                               int dst_w,
+                               int y,
+                               int init,
+                               int n,
+                               int masked,
+                         const float *exptable,
+                         const uint8_t *exp_bytes,
+                         const float  weight_fact_table,
+                         const uint64_t diff_max)
+{
+    const int cols = dst_w + n - 1;
+
+    const int dm_all          = diff_max > UINT32_MAX;
+    const uint32x4_t dm       = vdupq_n_u32(dm_all ? UINT32_MAX : (uint32_t)diff_max);
+    const uint32x4_t dm_mask  = vdupq_n_u32(dm_all ? UINT32_MAX : 0);
+    const uint32x4_t idx_max  = vdupq_n_u32(NLMEANS_EXPSIZE - 1);
+    const float32x4_t wft     = vdupq_n_f32(weight_fact_table);
+    const uint8x16_t idx_hi_off = vdupq_n_u8(64);
+
+    FUNC(nlmeans_colsum_advance)(csa, cols, p1a, p2a, bw, y, init, n);
+    FUNC(nlmeans_colsum_advance)(csb, cols, p1b, p2b, bw, y, init, n);
+
+    int x = 0;
+    for (; x + 16 <= dst_w; x += 16)
+    {
+        const uint8x16_t ia = FUNC(nlmeans_idx16_neon)(csa + x, n, masked, dm, dm_mask, idx_max, wft);
+        const uint8x16_t ib = FUNC(nlmeans_idx16_neon)(csb + x, n, masked, dm, dm_mask, idx_max, wft);
+        const uint8x16_t ia_hi = vsubq_u8(ia, idx_hi_off);
+        const uint8x16_t ib_hi = vsubq_u8(ib, idx_hi_off);
+        uint8x16_t ba[4], bb[4];
+        for (int k = 0; k < 4; k++)
+        {
+            const uint8x16x4_t tlo = vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE);
+            ba[k] = vqtbl4q_u8(tlo, ia);
+            bb[k] = vqtbl4q_u8(tlo, ib);
+            const uint8x16x4_t thi = vld1q_u8_x4(exp_bytes + k*NLMEANS_EXPSIZE + 64);
+            ba[k] = vqtbx4q_u8(ba[k], thi, ia_hi);
+            bb[k] = vqtbx4q_u8(bb[k], thi, ib_hi);
+#if defined(__aarch64__)
+            // Scheduling barrier (no code), as in nlmeans_row_neon_n
+            __asm__ __volatile__("" : "+w"(ba[k]), "+w"(bb[k]) : : "memory");
+#endif
+        }
+        uint32x4_t wa[4], wb[4];
+        FUNC(nlmeans_zip_bytes_neon)(ba, wa);
+        FUNC(nlmeans_zip_bytes_neon)(bb, wb);
+
+        const uint8x16_t a16  = vld1q_u8(cmpa + x);
+        const uint16x8_t a_lo = vmovl_u8(vget_low_u8(a16));
+        const uint16x8_t a_hi = vmovl_high_u8(a16);
+        const float32x4_t ca[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_lo))), vcvtq_f32_u32(vmovl_high_u16(a_lo)),
+                                    vcvtq_f32_u32(vmovl_u16(vget_low_u16(a_hi))), vcvtq_f32_u32(vmovl_high_u16(a_hi)) };
+        const uint8x16_t b16  = vld1q_u8(cmpb + x);
+        const uint16x8_t b_lo = vmovl_u8(vget_low_u8(b16));
+        const uint16x8_t b_hi = vmovl_high_u8(b16);
+        const float32x4_t cb[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(b_lo))), vcvtq_f32_u32(vmovl_high_u16(b_lo)),
+                                    vcvtq_f32_u32(vmovl_u16(vget_low_u16(b_hi))), vcvtq_f32_u32(vmovl_high_u16(b_hi)) };
+        for (int k = 0; k < 4; k++)
+        {
+            const float32x4_t w1 = vreinterpretq_f32_u32(wa[k]);
+            const float32x4_t w2 = vreinterpretq_f32_u32(wb[k]);
+            float32x4_t sw = vld1q_f32(ws + x + 4*k);
+            float32x4_t sp = vld1q_f32(ps + x + 4*k);
+            sw += w1;
+            sp += w1 * ca[k];
+            sw += w2;
+            sp += w2 * cb[k];
+            vst1q_f32(ws + x + 4*k, sw);
+            vst1q_f32(ps + x + 4*k, sp);
+        }
+    }
+    if (x < dst_w)
+    {
+        FUNC(nlmeans_row_neon_n)(ws, ps, csa, p1a, p2a, cmpa, NULL, bw, dst_w, y, init, n, masked, 0, x,
+                                 exptable, exp_bytes, weight_fact_table, diff_max);
+        FUNC(nlmeans_row_neon_n)(ws, ps, csb, p1b, p2b, cmpb, NULL, bw, dst_w, y, init, n, masked, 0, x,
+                                 exptable, exp_bytes, weight_fact_table, diff_max);
+    }
+}
+
+static void FUNC(nlmeans_row2_neon)(float *ws,
+                                    float *ps,
+                                    uint32_t *csa,
+                              const pixel *p1a,
+                              const pixel *p2a,
+                              const pixel *cmpa,
+                                    uint32_t *csb,
+                              const pixel *p1b,
+                              const pixel *p2b,
+                              const pixel *cmpb,
+                                    int bw,
+                                    int dst_w,
+                                    int y,
+                                    int init,
+                                    int n,
+                              const float *exptable,
+                              const uint8_t *exp_bytes,
+                              const float  weight_fact_table,
+                              const uint64_t diff_max)
+{
+    // Same rejection-mask condition as nlmeans_row_neon
+    const int masked = diff_max <= UINT32_MAX &&
+                       !((float)(uint32_t)diff_max * weight_fact_table >= (float)(NLMEANS_EXPSIZE - 1));
+    if (n == 7 && !masked)
+    {
+        FUNC(nlmeans_row2_neon_n)(ws, ps, csa, p1a, p2a, cmpa, csb, p1b, p2b, cmpb, bw, dst_w, y, init, 7, 0,
+                                  exptable, exp_bytes, weight_fact_table, diff_max);
+    }
+    else if (n == 7)
+    {
+        FUNC(nlmeans_row2_neon_n)(ws, ps, csa, p1a, p2a, cmpa, csb, p1b, p2b, cmpb, bw, dst_w, y, init, 7, 1,
+                                  exptable, exp_bytes, weight_fact_table, diff_max);
+    }
+    else
+    {
+        FUNC(nlmeans_row2_neon_n)(ws, ps, csa, p1a, p2a, cmpa, csb, p1b, p2b, cmpb, bw, dst_w, y, init, n, 1,
+                                  exptable, exp_bytes, weight_fact_table, diff_max);
+    }
+}
+#endif
 
 // Row-major variant of nlmeans_plane. Each output pixel receives exactly the
 // same contributions in the same (frame, dy, dx) order as the generic code,
@@ -1219,6 +1379,9 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         // Consecutive precomputed-weight displacements are queued and
         // accumulated together, in order, before the next other contribution.
         int npend = 0;
+        int cpend = 0;
+        uint32_t    *ca = NULL;
+        const pixel *p1a = NULL, *p2a = NULL, *cmpa = NULL;
         int disp = 0;
         for (int f = 0; f < nframes; f++)
         {
@@ -1230,6 +1393,14 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                     {
                         FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
                         npend = 0;
+                    }
+                    const int computed = !(dx == 0 && dy == 0 && f == 0) && !(sym && f == 0);
+                    if (cpend && !computed)
+                    {
+                        FUNC(nlmeans_row_neon)(ws, ps, ca, p1a, p2a, cmpa, NULL,
+                                               bw, dst_w, y, y == 0, n,
+                                               exptable, exp_bytes, weight_fact_table, diff_max);
+                        cpend = 0;
                     }
 
                     // Apply special weight tuning to origin patch
@@ -1259,20 +1430,33 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                         continue;
                     }
 
-                    FUNC(nlmeans_row_neon)(ws, ps,
-                                           colsum + (size_t)disp * (cols + 2*r_half),
-                                           src_pre        + (-n_half     )*bw - n_half,
-                                           compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
-                                           compare[f] + (y+dy)*bw + dx,
-                                           NULL,
-                                           bw, dst_w, y, y == 0, n,
-                                           exptable, exp_bytes, weight_fact_table, diff_max);
+                    // Computed displacements are processed in consecutive pairs
+                    uint32_t    *cs = colsum + (size_t)disp * (cols + 2*r_half);
+                    const pixel *p1 = src_pre        + (-n_half     )*bw - n_half;
+                    const pixel *p2 = compare_pre[f] + (-n_half + dy)*bw - n_half + dx;
+                    const pixel *cm = compare[f] + (y+dy)*bw + dx;
+                    if (!cpend)
+                    {
+                        ca = cs; p1a = p1; p2a = p2; cmpa = cm;
+                        cpend = 1;
+                        continue;
+                    }
+                    FUNC(nlmeans_row2_neon)(ws, ps, ca, p1a, p2a, cmpa, cs, p1, p2, cm,
+                                            bw, dst_w, y, y == 0, n,
+                                            exptable, exp_bytes, weight_fact_table, diff_max);
+                    cpend = 0;
                 }
             }
         }
         if (npend)
         {
             FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
+        }
+        if (cpend)
+        {
+            FUNC(nlmeans_row_neon)(ws, ps, ca, p1a, p2a, cmpa, NULL,
+                                   bw, dst_w, y, y == 0, n,
+                                   exptable, exp_bytes, weight_fact_table, diff_max);
         }
 
         // Copy row without border
