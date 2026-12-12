@@ -1251,27 +1251,46 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
     // Allocate temporary pixel sums
     struct PixelSum *tmp_data = calloc(dst_w * dst_h, sizeof(struct PixelSum));
 
+    // Process the plane in horizontal strips so the integral image and
+    // pixel sums of a strip stay cache resident across all displacements.
+    // Integral rows are rebased to zero at the row above each strip; patch
+    // sums are row/column differences, so the result is identical (the
+    // unsigned arithmetic is modular). Per-pixel accumulation order
+    // (frame, dy, dx) is unchanged.
+    const int strip_rows = 64;
+    const int strip_max  = dst_h < strip_rows ? dst_h : strip_rows;
+
     // Allocate integral image
     const int integral_stride    = ((dst_w + n + 15) / 16 * 16) + 2 * 16;
-    integral_pixel* const integral_mem = calloc(integral_stride * (dst_h + n + 1), sizeof(integral_pixel));
+    integral_pixel* const integral_mem = calloc(integral_stride * (strip_max + n + 1), sizeof(integral_pixel));
     integral_pixel* const integral     = integral_mem + integral_stride + 16;
 
-    // Iterate through available frames; temporal neighbors wrap around the buffer pool
+    // Prefilter all frames up front, in the original frame order
     for (int f = 0; f < nframes; f++)
     {
         Frame *f_frame = &frame[(slot + f) % frame_pool_size];
 
         FUNC(nlmeans_prefilter)(&f_frame->plane[plane], prefilter);
 
-        // Compare image
-        const pixel *compare     = f_frame->plane[plane].image;
-        const pixel *compare_pre = f_frame->plane[plane].image_pre;
-
         // Prefiltered source image; buffer is allocated lazily
         if (f == 0)
         {
             src_pre = f_frame->plane[plane].image_pre;
         }
+    }
+
+    for (int y0 = 0; y0 < dst_h; y0 += strip_rows)
+    {
+    const int y1 = (y0 + strip_rows < dst_h) ? y0 + strip_rows : dst_h;
+
+    // Iterate through available frames; temporal neighbors wrap around the buffer pool
+    for (int f = 0; f < nframes; f++)
+    {
+        Frame *f_frame = &frame[(slot + f) % frame_pool_size];
+
+        // Compare image
+        const pixel *compare     = f_frame->plane[plane].image;
+        const pixel *compare_pre = f_frame->plane[plane].image_pre;
 
         // Iterate through all displacements
         for (int dy = -r_half; dy <= r_half; dy++)
@@ -1282,7 +1301,7 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                 // Apply special weight tuning to origin patch
                 if (dx == 0 && dy == 0 && f == 0)
                 {
-                    for (int y = 0; y < dst_h; y++)
+                    for (int y = y0; y < y1; y++)
                     {
                         for (int x = 0; x < dst_w; x++)
                         {
@@ -1293,26 +1312,26 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                     continue;
                 }
 
-                // Build integral
+                // Build integral rows y0 .. y1+n-2 (local rows 0 .. y1-y0+n-2)
                 functions->build_integral(integral,
                                           integral_stride,
-                                          src,
-                                          src_pre,
-                                          compare,
-                                          compare_pre,
+                                          src + y0*bw,
+                                          src_pre + y0*bw,
+                                          compare + y0*bw,
+                                          compare_pre + y0*bw,
                                           w,
                                           border,
                                           dst_w,
-                                          dst_h,
+                                          y1 - y0 - 1,
                                           dx,
                                           dy,
                                           n);
 
                 // Average displacement
-                for (int y = 0; y < dst_h; y++)
+                for (int y = y0; y < y1; y++)
                 {
-                    const integral_pixel *integral_ptr1 = integral + (y  -1)*integral_stride - 1;
-                    const integral_pixel *integral_ptr2 = integral + (y+n-1)*integral_stride - 1;
+                    const integral_pixel *integral_ptr1 = integral + (y-y0  -1)*integral_stride - 1;
+                    const integral_pixel *integral_ptr2 = integral + (y-y0+n-1)*integral_stride - 1;
 
                     for (int x = 0; x < dst_w; x++)
                     {
@@ -1341,6 +1360,7 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                 }
             }
         }
+    }
     }
 
     // Copy image without border
