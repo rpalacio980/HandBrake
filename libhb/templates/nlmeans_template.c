@@ -747,27 +747,45 @@ void FUNC(nlmeans_zip_bytes_neon)(const uint8x16_t b[4], uint32x4_t wbits[4])
     wbits[3] = vreinterpretq_u32_u16(whi.val[1]);
 }
 
-// Same per-pixel accumulation expressions as the scalar loop.
+// Same per-pixel accumulation expressions as the scalar loop. cf holds the
+// compare pixels already converted to float (exact for every pixel value).
 static inline __attribute__((always_inline))
-void FUNC(nlmeans_acc16_neon)(float *ws, float *ps, const pixel *cmp, const uint32x4_t wbits[4])
+void FUNC(nlmeans_acc16_neon)(float *ws, float *ps, const float *cf, const uint32x4_t wbits[4])
 {
-    const uint8x16_t c16  = vld1q_u8(cmp);
-    const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
-    const uint16x8_t c_hi = vmovl_high_u8(c16);
-    const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
-                               vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
     for (int k = 0; k < 4; k++)
     {
         const float32x4_t w = vreinterpretq_f32_u32(wbits[k]);
+        const float32x4_t c = vld1q_f32(cf + 4*k);
         float32x4_t sw = vld1q_f32(ws + 4*k);
         float32x4_t sp = vld1q_f32(ps + 4*k);
         sw += w;
-        sp += w * c[k];
+        sp += w * c;
         vst1q_f32(ws + 4*k, sw);
         vst1q_f32(ps + 4*k, sp);
     }
 }
 #endif
+
+// Converts len pixels to float; the same values the accumulation loops would
+// get by converting each pixel on every use.
+static void FUNC(nlmeans_row_to_float)(float *dst, const pixel *src, int len)
+{
+    int x = 0;
+    for (; x + 16 <= len; x += 16)
+    {
+        const uint8x16_t c16  = vld1q_u8(src + x);
+        const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
+        const uint16x8_t c_hi = vmovl_high_u8(c16);
+        vst1q_f32(dst + x,      vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))));
+        vst1q_f32(dst + x + 4,  vcvtq_f32_u32(vmovl_high_u16(c_lo)));
+        vst1q_f32(dst + x + 8,  vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))));
+        vst1q_f32(dst + x + 12, vcvtq_f32_u32(vmovl_high_u16(c_hi)));
+    }
+    for (; x < len; x++)
+    {
+        dst[x] = src[x];
+    }
+}
 
 // Equivalent of build_integral + the scalar averaging loop for one displacement
 // and one output row y. Patch sums are computed as separable box sums (column
@@ -782,6 +800,7 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
                              const pixel *p1,
                              const pixel *p2,
                              const pixel *cmp_row,
+                             const float *cmp_f,
                                    float *wout,
                                    int bw,
                                    int dst_w,
@@ -860,8 +879,8 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
                 }
                 continue;
             }
-            FUNC(nlmeans_acc16_neon)(ws + x,      ps + x,      cmp_row + x,      wa);
-            FUNC(nlmeans_acc16_neon)(ws + x + 16, ps + x + 16, cmp_row + x + 16, wb);
+            FUNC(nlmeans_acc16_neon)(ws + x,      ps + x,      cmp_f + x,      wa);
+            FUNC(nlmeans_acc16_neon)(ws + x + 16, ps + x + 16, cmp_f + x + 16, wb);
         }
         for (; x + 16 <= dst_w; x += 16)
         {
@@ -883,7 +902,7 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
                 }
                 continue;
             }
-            FUNC(nlmeans_acc16_neon)(ws + x, ps + x, cmp_row + x, wbits);
+            FUNC(nlmeans_acc16_neon)(ws + x, ps + x, cmp_f + x, wbits);
         }
 #endif
         for (; x + 4 <= dst_w; x += 4)
@@ -966,24 +985,20 @@ void FUNC(nlmeans_row_neon_n)(float *ws,
 static void FUNC(nlmeans_accumulate_w_neon)(float *ws,
                                             float *ps,
                                       const float *wrow,
-                                      const pixel *cmp_row,
+                                      const float *cmp_f,
                                             int dst_w)
 {
     int x = 0;
     for (; x + 16 <= dst_w; x += 16)
     {
-        const uint8x16_t c16  = vld1q_u8(cmp_row + x);
-        const uint16x8_t c_lo = vmovl_u8(vget_low_u8(c16));
-        const uint16x8_t c_hi = vmovl_high_u8(c16);
-        const float32x4_t c[4] = { vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_lo))), vcvtq_f32_u32(vmovl_high_u16(c_lo)),
-                                   vcvtq_f32_u32(vmovl_u16(vget_low_u16(c_hi))), vcvtq_f32_u32(vmovl_high_u16(c_hi)) };
         for (int k = 0; k < 4; k++)
         {
             const float32x4_t w = vld1q_f32(wrow + x + 4*k);
+            const float32x4_t c = vld1q_f32(cmp_f + x + 4*k);
             float32x4_t sw = vld1q_f32(ws + x + 4*k);
             float32x4_t sp = vld1q_f32(ps + x + 4*k);
             sw += w;
-            sp += w * c[k];
+            sp += w * c;
             vst1q_f32(ws + x + 4*k, sw);
             vst1q_f32(ps + x + 4*k, sp);
         }
@@ -992,7 +1007,7 @@ static void FUNC(nlmeans_accumulate_w_neon)(float *ws,
     {
         const float weight = wrow[x];
         ws[x] += weight;
-        ps[x] += weight * cmp_row[x];
+        ps[x] += weight * cmp_f[x];
     }
 }
 
@@ -1004,6 +1019,7 @@ static void FUNC(nlmeans_row_neon)(float *ws,
                              const pixel *p1,
                              const pixel *p2,
                              const pixel *cmp_row,
+                             const float *cmp_f,
                                    float *wout,
                                    int bw,
                                    int dst_w,
@@ -1025,17 +1041,17 @@ static void FUNC(nlmeans_row_neon)(float *ws,
                        !((float)(uint32_t)diff_max * weight_fact_table >= (float)(NLMEANS_EXPSIZE - 1));
     if (n == 7 && !masked)
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 0,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, cmp_f, wout, bw, dst_w, y, init, 7, 0,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else if (n == 7)
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, 7, 1,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, cmp_f, wout, bw, dst_w, y, init, 7, 1,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
     else
     {
-        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, wout, bw, dst_w, y, init, n, 1,
+        FUNC(nlmeans_row_neon_n)(ws, ps, colsum, p1, p2, cmp_row, cmp_f, wout, bw, dst_w, y, init, n, 1,
                                  exptable, exp_bytes, weight_fact_table, diff_max);
     }
 }
@@ -1118,6 +1134,9 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     const int nprim   = sym ? (r*r - 1) / 2 : 0;
     float *wring = sym ? malloc((size_t)nprim * wrows * wstride * sizeof(float)) : NULL;
 
+    const int cf_stride = dst_w + 2*r_half;
+    float *cf = malloc((size_t)nframes * r * cf_stride * sizeof(float));
+
     for (int y = sym ? -r_half : 0; y < dst_h; y++)
     {
         if (sym)
@@ -1138,6 +1157,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                                            src_pre        + (-n_half     )*bw - n_half - r_half,
                                            compare_pre[0] + (-n_half + dy)*bw - n_half + dx - r_half,
                                            NULL,
+                                           NULL,
                                            wring + ((size_t)pi * wrows + slot_w) * wstride,
                                            bw, wstride, y, y == -r_half, n,
                                            exptable, exp_bytes, weight_fact_table, diff_max);
@@ -1150,6 +1170,17 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         }
 
         memset(ws, 0, 2 * (size_t)dst_w * sizeof(float));
+
+        // Float copies of compare rows y - r_half .. y + r_half, columns
+        // -r_half .. dst_w + r_half - 1; row Y lives in ring slot Y mod r.
+        for (int f = 0; f < nframes; f++)
+        {
+            for (int yy = y == 0 ? -r_half : y + r_half; yy <= y + r_half; yy++)
+            {
+                FUNC(nlmeans_row_to_float)(cf + ((size_t)f * r + (yy % r + r) % r) * cf_stride,
+                                           compare[f] + yy*bw - r_half, cf_stride);
+            }
+        }
 
         int disp = 0;
         for (int f = 0; f < nframes; f++)
@@ -1181,7 +1212,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                         const int slot_w = ((wy % wrows) + wrows) % wrows;
                         FUNC(nlmeans_accumulate_w_neon)(ws, ps,
                                                         wring + ((size_t)pi * wrows + slot_w) * wstride + r_half + wx,
-                                                        compare[0] + (y+dy)*bw + dx,
+                                                        cf + ((size_t)f * r + ((y+dy) % r + r) % r) * cf_stride + r_half + dx,
                                                         dst_w);
                         continue;
                     }
@@ -1191,6 +1222,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                                            src_pre        + (-n_half     )*bw - n_half,
                                            compare_pre[f] + (-n_half + dy)*bw - n_half + dx,
                                            compare[f] + (y+dy)*bw + dx,
+                                           cf + ((size_t)f * r + ((y+dy) % r + r) % r) * cf_stride + r_half + dx,
                                            NULL,
                                            bw, dst_w, y, y == 0, n,
                                            exptable, exp_bytes, weight_fact_table, diff_max);
@@ -1210,6 +1242,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
     free(ws);
     free(colsum);
     free(wring);
+    free(cf);
 }
 #endif
 
