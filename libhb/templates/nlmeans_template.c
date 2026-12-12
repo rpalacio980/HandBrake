@@ -1320,20 +1320,18 @@ static void FUNC(nlmeans_plane)(NLMeansFunctions *functions,
                         // Difference between patches
                         const integral_pixel diff = (integral_pixel)(integral_ptr2[n] - integral_ptr2[0] - integral_ptr1[n] + integral_ptr1[0]);
 
-                        // Sum pixel with weight
-                        if (diff < diff_max)
-                        {
-                            const int diffidx = (int)(diff * weight_fact_table);
+                        // Sum pixel with weight, branch-free:
+                        // out-of-range diffs select exptable[NLMEANS_EXPSIZE-1],
+                        // which is 0, and adding a zero weight to the
+                        // non-negative sums leaves them unchanged
+                        int diffidx = diff < diff_max ? (int)(diff * weight_fact_table) : NLMEANS_EXPSIZE - 1;
+                        diffidx = diffidx < NLMEANS_EXPSIZE ? diffidx : NLMEANS_EXPSIZE - 1;
 
-                            if (diffidx < NLMEANS_EXPSIZE)
-                            {
-                                //float weight = exp(-diff*weightFact);
-                                const float weight = exptable[diffidx];
+                        //float weight = exp(-diff*weightFact);
+                        const float weight = exptable[diffidx];
 
-                                tmp_data[y*dst_w + x].weight_sum += weight;
-                                tmp_data[y*dst_w + x].pixel_sum  += weight * compare[(y+dy)*bw + x + dx];
-                            }
-                        }
+                        tmp_data[y*dst_w + x].weight_sum += weight;
+                        tmp_data[y*dst_w + x].pixel_sum  += weight * compare[(y+dy)*bw + x + dx];
 
                         integral_ptr1++;
                         integral_ptr2++;
