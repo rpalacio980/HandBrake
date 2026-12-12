@@ -229,6 +229,87 @@ hb_filter_object_t hb_filter_nlmeans =
 #include "templates/nlmeans_template.c"
 #undef BIT_DEPTH
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+
+// Inclusive prefix scan of 4 uint32 lanes plus carry-in (modular, same as scalar)
+static inline uint32x4_t nlmeans_scan4_neon(uint32x4_t v, uint32x4_t carry)
+{
+    const uint32x4_t zero = vdupq_n_u32(0);
+    v = vaddq_u32(v, vextq_u32(zero, v, 3));
+    v = vaddq_u32(v, vextq_u32(zero, v, 2));
+    return vaddq_u32(v, carry);
+}
+
+// NEON equivalent of build_integral_8_sse4; processes 16 pixels per step,
+// relying on the same plane border and integral stride padding as the x86 path
+static void build_integral_8_neon(void *integral,
+                                  int   integral_stride,
+                            const void *in_src,
+                            const void *in_src_pre,
+                            const void *in_compare,
+                            const void *in_compare_pre,
+                                  int   w,
+                                  int   border,
+                                  int   dst_w,
+                                  int   dst_h,
+                                  int   dx,
+                                  int   dy,
+                                  int   n)
+{
+    const int bw = w + 2 * border;
+    const int n_half = (n-1) /2;
+
+    const uint8_t *src_pre     = (const uint8_t *)(in_src_pre);
+    const uint8_t *compare_pre = (const uint8_t *)(in_compare_pre);
+
+    for (int y = 0; y < dst_h + n; y++)
+    {
+        uint32x4_t carry = vdupq_n_u32(0);
+
+        const uint8_t *pixel_src     = src_pre     + (y-n_half   )*bw - n_half;
+        const uint8_t *pixel_compare = compare_pre + (y-n_half+dy)*bw - n_half + dx;
+        const uint32_t *prev = (const uint32_t *)(integral) + ((y > 0 ? y-1 : 0) * integral_stride);
+        uint32_t *out = (uint32_t *)(integral) + (y*integral_stride);
+
+        for (int x = 0; x < dst_w + n; x += 16)
+        {
+            const uint8x16_t p1 = vld1q_u8(pixel_src);
+            const uint8x16_t p2 = vld1q_u8(pixel_compare);
+
+            // |a-b|^2 == (a-b)^2, exact in 16 bits for 8-bit input
+            const uint8x16_t ad = vabdq_u8(p1, p2);
+            const uint16x8_t sq_lo = vmull_u8(vget_low_u8(ad),  vget_low_u8(ad));
+            const uint16x8_t sq_hi = vmull_high_u8(ad, ad);
+
+            uint32x4_t s0 = nlmeans_scan4_neon(vmovl_u16(vget_low_u16(sq_lo)), carry);
+            uint32x4_t s1 = nlmeans_scan4_neon(vmovl_high_u16(sq_lo), vdupq_laneq_u32(s0, 3));
+            uint32x4_t s2 = nlmeans_scan4_neon(vmovl_u16(vget_low_u16(sq_hi)), vdupq_laneq_u32(s1, 3));
+            uint32x4_t s3 = nlmeans_scan4_neon(vmovl_high_u16(sq_hi), vdupq_laneq_u32(s2, 3));
+            carry = vdupq_laneq_u32(s3, 3);
+
+            if (y > 0)
+            {
+                s0 = vaddq_u32(s0, vld1q_u32(prev));
+                s1 = vaddq_u32(s1, vld1q_u32(prev + 4));
+                s2 = vaddq_u32(s2, vld1q_u32(prev + 8));
+                s3 = vaddq_u32(s3, vld1q_u32(prev + 12));
+            }
+
+            vst1q_u32(out,      s0);
+            vst1q_u32(out + 4,  s1);
+            vst1q_u32(out + 8,  s2);
+            vst1q_u32(out + 12, s3);
+
+            prev          += 16;
+            out           += 16;
+            pixel_src     += 16;
+            pixel_compare += 16;
+        }
+    }
+}
+#endif // __aarch64__
+
 static int nlmeans_init(hb_filter_object_t *filter,
                            hb_filter_init_t *init)
 {
@@ -258,6 +339,9 @@ static int nlmeans_init(hb_filter_object_t *filter,
             pv->nlmeans_plane         = nlmeans_plane_8;
         #if defined(ARCH_X86)
             nlmeans_init_x86(functions, 8);
+        #elif defined(__aarch64__)
+            functions->build_integral = build_integral_8_neon;
+            hb_log("NLMeans using NEON optimizations");
         #endif
             break;
 
