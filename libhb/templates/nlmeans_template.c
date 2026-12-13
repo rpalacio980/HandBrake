@@ -1027,16 +1027,25 @@ static void FUNC(nlmeans_accumulate_w_neon)(float *ws,
 // Accumulates cnt consecutive rows of precomputed weights in one pass: the
 // row sums are loaded and stored once per 16 pixels instead of once per
 // displacement. Each pixel receives the same contributions in the same
-// order, with the same expressions as nlmeans_accumulate_w_neon.
+// order, with the same expressions as nlmeans_accumulate_w_neon. With zero
+// set, the row sums start from +0.0f in registers instead of being loaded
+// from a zeroed row (the caller then skips that memset); the sums are
+// identical.
 static void FUNC(nlmeans_accumulate_wn_neon)(float *ws,
                                              float *ps,
                                        const float * const *wrow,
                                        const pixel * const *cmp_row,
                                              int cnt,
-                                             int dst_w)
+                                             int dst_w,
+                                             int zero)
 {
     if (cnt == 1)
     {
+        if (zero)
+        {
+            memset(ws, 0, dst_w * sizeof(float));
+            memset(ps, 0, dst_w * sizeof(float));
+        }
         FUNC(nlmeans_accumulate_w_neon)(ws, ps, wrow[0], cmp_row[0], dst_w);
         return;
     }
@@ -1046,8 +1055,8 @@ static void FUNC(nlmeans_accumulate_wn_neon)(float *ws,
         float32x4_t sw[4], sp[4];
         for (int k = 0; k < 4; k++)
         {
-            sw[k] = vld1q_f32(ws + x + 4*k);
-            sp[k] = vld1q_f32(ps + x + 4*k);
+            sw[k] = zero ? vdupq_n_f32(0.0f) : vld1q_f32(ws + x + 4*k);
+            sp[k] = zero ? vdupq_n_f32(0.0f) : vld1q_f32(ps + x + 4*k);
         }
         for (int i = 0; i < cnt; i++)
         {
@@ -1071,6 +1080,11 @@ static void FUNC(nlmeans_accumulate_wn_neon)(float *ws,
     }
     for (; x < dst_w; x++)
     {
+        if (zero)
+        {
+            ws[x] = 0.0f;
+            ps[x] = 0.0f;
+        }
         for (int i = 0; i < cnt; i++)
         {
             const float weight = wrow[i][x];
@@ -1416,7 +1430,14 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
             }
         }
 
-        memset(ws, 0, 2 * (size_t)dst_w * sizeof(float));
+        // With sym, the first contribution of the row is always the first
+        // queued run of precomputed-weight displacements (dy = -r_half comes
+        // first), which then starts from zero sums instead of a memset row.
+        int fresh = sym;
+        if (!fresh)
+        {
+            memset(ws, 0, 2 * (size_t)dst_w * sizeof(float));
+        }
 
         // Consecutive precomputed-weight displacements are queued and
         // accumulated together, in order, before the next other contribution.
@@ -1433,7 +1454,8 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                 {
                     if (npend && (!sym || f != 0 || (dx == 0 && dy == 0)))
                     {
-                        FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
+                        FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w, fresh);
+                        fresh = 0;
                         npend = 0;
                     }
                     const int computed = !(dx == 0 && dy == 0 && f == 0) && !(sym && f == 0);
@@ -1489,7 +1511,7 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
         }
         if (npend)
         {
-            FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w);
+            FUNC(nlmeans_accumulate_wn_neon)(ws, ps, pend_w, pend_c, npend, dst_w, fresh);
         }
         if (cpend)
         {
