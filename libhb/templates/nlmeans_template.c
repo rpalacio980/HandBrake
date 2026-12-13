@@ -1498,9 +1498,26 @@ static void FUNC(nlmeans_plane_neon)(Frame *frame,
                                               exptable, exp_bytes, weight_fact_table, diff_max);
         }
 
-        // Copy row without border
+        // Copy row without border. The vector part does the same IEEE
+        // division, the same truncating float -> int32 conversion and keeps
+        // the low 8 bits, as the scalar code does for the [0, 255] range
+        // (and 0 for NaN) of a weighted average of 8-bit pixels.
         pixel result;
-        for (int x = 0; x < dst_w; x++)
+        int x = 0;
+        for (; x + 16 <= dst_w; x += 16)
+        {
+            int32x4_t q[4];
+            for (int k = 0; k < 4; k++)
+            {
+                q[k] = vcvtq_s32_f32(vdivq_f32(vld1q_f32(ps + x + 4*k), vld1q_f32(ws + x + 4*k)));
+            }
+            const uint16x8_t lo = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(q[0])), vmovn_u32(vreinterpretq_u32_s32(q[1])));
+            const uint16x8_t hi = vcombine_u16(vmovn_u32(vreinterpretq_u32_s32(q[2])), vmovn_u32(vreinterpretq_u32_s32(q[3])));
+            const uint8x16_t r8 = vcombine_u8(vmovn_u16(lo), vmovn_u16(hi));
+            const uint8x16_t s8 = vld1q_u8(src + y*bw + x);
+            vst1q_u8(dst + y*dst_s + x, vbslq_u8(vceqzq_u8(r8), s8, r8));
+        }
+        for (; x < dst_w; x++)
         {
             result = (pixel)(ps[x] / ws[x]);
             *(dst + y*dst_s + x) = result ? result : *(src + y*bw + x);
